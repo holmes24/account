@@ -138,5 +138,94 @@ class Workflows(unittest.TestCase):
         self.assertTrue(self.api.get("/api/export?format=xlsx").content.startswith(b"PK"))
         self.assertIn("Approved deductions",self.api.get("/api/export").text)
 
+    def test_demo_examples_are_public_and_isolated(self):
+        with TestClient(app) as guest:
+            data=guest.get("/api/scanify/demo").json()
+            self.assertEqual(data["mode"],"demo")
+            self.assertEqual(sum(sum(row[k] for k in "hsldm") for row in data["wage"]["days"]),119)
+            self.assertEqual((data["expense"]["before"],data["expense"]["after"]),("872.31","454.31"))
+            self.assertEqual(guest.get("/api/state").status_code,401)
+        self.assertFalse(any(p["name"]=="Anika Rao" for p in self.api.get("/api/state").json()["people"]))
+
+    def test_sheet_persistence_and_review(self):
+        evidence=self.upload("worksheet.txt",b"Supporting bill for the worksheet test")
+        cid=self.claim(category="Auto",attachments=[evidence],fields={"bill_number":"000015","distance_km":"2.50","payer":"Employee"})
+        c=self.get(cid);line=c["lines"][0]
+        self.assertEqual(line["fields"]["bill_number"],"000015")
+        self.assertIn(evidence,line["attachments"])
+        self.assertIsNone(c["employee_id"])
+        self.assertEqual(c["employee_name"],"Test worker")
+        self.act(cid,"Review line",line=line["id"],decision="On hold",note="Clarify the route")
+        self.act(cid,"Verify")
+        r=self.api.post(f"/api/claims/{cid}/action",json=dict(action="Approve",note="Review",version=self.get(cid)["version"]))
+        self.assertEqual(r.status_code,400)
+        self.act(cid,"Review line",line=line["id"],decision="Accepted",note="Route verified")
+        self.authorize(cid)
+        from openpyxl import load_workbook
+        book=load_workbook(io.BytesIO(self.api.get(f"/api/statements/{cid}/xlsx").content))
+        self.assertIn("Expense sheet",book.sheetnames)
+        self.assertEqual(book["Expense sheet"]["D3"].value,"25.05")
+
+    def test_wage_types_and_counts(self):
+        for category,frequency in [("Regular wages","Work period"),("FE wages","Monthly"),("Scanning","Weekly")]:
+            cid=self.claim("Wages",category,basis="Per day",qty="2",unit_rate="400.15",frequency=frequency,workers="1",
+                           source_person="External account",confirmation="Coordinator confirmed",
+                           days=[dict(date="2026-08-18",h=0,s=28,l=24,d=0,m=0)])
+            c=self.get(cid)
+            self.assertEqual(c["gross"],"800.30")
+            self.assertEqual(c["lines"][0]["days"][0]["s"],28)
+            self.assertEqual(c["lines"][0]["frequency"],frequency)
+        bad=dict(kind="Wages",person=self.worker,ulb="Fixture ULB",title="Bad frequency",start="2026-08-18",
+                 lines=[dict(category="FE wages",frequency="Daily",gross="40")])
+        self.assertEqual(self.api.post("/api/records/claims",json=bad).status_code,400)
+
+    def test_payment_batch_approval_and_partial_settlement(self):
+        cid=self.claim(category="Batch fixture")
+        self.authorize(cid)
+        draft=dict(name="Test batch",claims=[cid])
+        bid=self.api.post("/api/payment-batches",json=draft).json()["id"]
+        self.assertEqual(self.api.post("/api/payment-batches",json=draft).status_code,400)
+        url=f"/api/payment-batches/{bid}"
+        for version,status in enumerate(["Pending Verification","Verified","Awaiting Approval","Approved","Payment Processing"],1):
+            self.api.post(url,json=dict(status=status,version=version)).raise_for_status()
+        pm=self.put("payments",type="Company QR",person=self.worker,date="2026-08-18",amount="10",ref="BATCH-PARTIAL",purpose="Batch test")
+        self.put("allocations",payment=pm,claim=cid,amount="10")
+        batch=next(b for b in self.api.get("/api/state").json()["batches"] if b["id"]==bid)
+        self.assertEqual((batch["payment_status"],batch["remaining"]),("Partially Paid","15.05"))
+
+    def test_three_way_wage_reconciliation(self):
+        cid=self.claim("Wages","Regular wages",basis="Per day",qty="2",unit_rate="400")
+        c=self.get(cid)
+        def source(name,content):return dict(doc=self.upload(name,content),sheet=1,key="A",count="B",first=2,last=2)
+        p=dict(claim=cid,version=c["version"],line=c["lines"][0]["id"],field=source("submitted-worker.csv",b"ID,Count\nActual,119"),
+               system=source("downloaded-worker.csv",b"ID,Count\nDownloaded,118"),field_key="Actual",system_key="Downloaded",
+               approved_count="119",field_rate="400",system_rate="390",note="Actual worker confirmed by coordinator")
+        self.api.post("/api/wage-checks",json=p).raise_for_status()
+        check=self.get(cid)["lines"][0]["checks"][0]
+        self.assertEqual((check["field_count"],check["system_count"],check["approved_count"]),("119","118","119"))
+        self.assertEqual(self.api.post("/api/wage-checks",json=p).status_code,400)
+
+    def test_recovery_requires_review_and_actual_company_payment(self):
+        cid=self.claim(category="Recovery fixture",gross="24.95")
+        self.authorize(cid)
+        pid=self.put("payments",type="Company QR",person=self.worker,date="2026-08-18",amount="25.00",ref="EXCESS-5P",purpose="Confirmed transfer fixture")
+        allocation=dict(claim=cid,payment=pid,amount="25.00")
+        self.assertEqual(self.api.post("/api/records/allocations",json=allocation).status_code,400)
+        self.put("allocations",**allocation,confirm_recovery=True,source=self.doc,note="Both amounts verified from transaction")
+        c=self.get(cid)
+        self.assertEqual((c["stage"],c["balance"],c["recoverable"]),("Recovery due","-0.05","0.05"))
+
+    def test_rejected_and_held_lines_retain_original(self):
+        cid=self.put("claims",kind="Expenses",person=self.worker,ulb="Fixture ULB",title="Split review",
+            start="2026-08-18",beneficiary=self.payee,lines=[dict(category="Auto",gross="30.15"),dict(category="Travel",gross="10.11")])
+        first,second=self.get(cid)["lines"]
+        self.act(cid,"Review line",line=first["id"],decision="Rejected",note="Duplicate charge")
+        self.act(cid,"Review line",line=second["id"],decision="On hold",note="Ticket pending")
+        c=self.get(cid)
+        self.assertEqual((c["gross"],c["rejected"],c["hold_amount"],Decimal(c["payable"])),("40.26","30.15","10.11",Decimal(0)))
+        self.act(cid,"Review line",line=second["id"],decision="Accepted",note="Ticket checked")
+        self.authorize(cid)
+        self.assertEqual(self.get(cid)["balance"],"10.11")
+
 if __name__=="__main__":unittest.main(verbosity=2)
 

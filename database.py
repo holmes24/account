@@ -98,7 +98,14 @@ def init():
         for name in ("work_id","work_count","identity_note"):
             if name not in line_columns:
                 db.execute(f"ALTER TABLE line ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
-        db.execute("PRAGMA user_version=3")
+        from worksheets import SCHEMA as WORKSHEET_SCHEMA
+        db.executescript(WORKSHEET_SCHEMA)
+        from finance_ops import SCHEMA as OPERATIONS_SCHEMA
+        db.executescript(OPERATIONS_SCHEMA)
+        person_columns={r["name"] for r in db.execute("PRAGMA table_info(person)")}
+        for name in ("state","city"):
+            if name not in person_columns: db.execute(f"ALTER TABLE person ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        db.execute("PRAGMA user_version=6")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)
 
@@ -132,10 +139,22 @@ def audit(db,actor,event,entity,entity_id,detail=""):
     insert(db,"audit",actor=actor,event=event,entity=entity,entity_id=entity_id,detail=detail,time=now())
 
 def balances(db,cid):
-    gross=sum((Decimal(r[0]) for r in db.execute("SELECT gross FROM line WHERE claim=?",(cid,))),Decimal(0))
-    ded=sum((Decimal(r[0]) for r in db.execute("SELECT d.amount FROM deduction d JOIN line l ON l.id=d.line WHERE l.claim=? AND d.status='Approved'",(cid,))),Decimal(0))
-    paid=sum((Decimal(r[0]) for r in db.execute("SELECT amount FROM allocation WHERE claim=?",(cid,))),Decimal(0))
-    return {k:fmt(v) for k,v in dict(gross=gross,deductions=ded,approved_net=gross-ded,allocated=paid,balance=gross-ded-paid).items()}
+    stage=one(db,"SELECT stage FROM claim WHERE id=?",(cid,))["stage"]
+    gross=ded=rejected=held=Decimal(0)
+    for line in rows(db,"SELECT l.id,l.gross,r.decision FROM line l LEFT JOIN line_review r ON r.line=l.id WHERE l.claim=?",(cid,)):
+        value=Decimal(line["gross"])
+        reduction=sum((Decimal(r[0]) for r in db.execute("SELECT amount FROM deduction WHERE line=? AND status='Approved'",(line["id"],))),Decimal(0))
+        gross+=value;ded+=reduction
+        if line["decision"]=="Rejected" or stage=="Rejected":rejected+=value-reduction
+        elif stage=="On hold" or line["decision"] in {"On hold","Clarification requested"}:held+=value-reduction
+    offsets={"Advance issued":Decimal(0),"Company QR":Decimal(0),"Bank payment":Decimal(0)}
+    for kind,value in db.execute("SELECT p.type,a.amount FROM allocation a JOIN payment p ON p.id=a.payment WHERE a.claim=?",(cid,)):
+        offsets[kind]=offsets.get(kind,Decimal(0))+Decimal(value)
+    paid=sum(offsets.values());net=gross-ded-rejected
+    balance=net-held-paid
+    return {k:fmt(v) for k,v in dict(gross=gross,deductions=ded,rejected=rejected,hold_amount=held,approved_net=net,
+        allocated=paid,advances=offsets["Advance issued"],qr=offsets["Company QR"],direct=offsets["Bank payment"],
+        balance=balance,payable=max(Decimal(0),balance),recoverable=max(Decimal(0),-balance)).items()}
 
 def apply_rate(db,category,ulb,when,qty,gross):
     # Choose location and effective date before looking for the appropriate band.

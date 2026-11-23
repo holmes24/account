@@ -2,6 +2,14 @@
 
 FieldLedger is a local accounts workbench for waste-management field teams. Open http://127.0.0.1:8784 on the computer running the server. The installed Windows copy includes its Python environment and compiled React frontend.
 
+## Try the worksheets
+
+Open **Wages → Worked example** for the 119-plate daily grid. **Expenses → Worked example** opens the settlement. Change the demo deduction status to compare its two balances. The public endpoint `GET /api/scanify/demo` serves an isolated fictional directory and two examples. The authenticated directory in `GET /api/state` uses the local team. External employee IDs and Total Code stay empty until a provider has supplied them. Total Code is an opaque external value. The provider boundary is in `worksheets.py`. Live integration needs the vendor's base URL, authentication contract and employee, ULB and dated work-report schemas.
+
+A submitted sheet saves its identity snapshot, submission date, category or work details and evidence links. Enter known daily counts explicitly, including zero. Blank property cells represent missing counts. In **Wages → Compare sheets**, choose the source ranges, identify the actual worker's open wage line, review the two source identities and record the Accounts calculation. Reconciliation retains both source files and the review reason. In **Payments**, group approved submissions into batches and review them before processing. The partial and paid states follow the allocations recorded against batch items.
+
+The additive SQLite migration creates sheet_header, line_worksheet, wage_day, line_attachment, line_review, original_line, wage_check, payment_batch and batch_item. Existing records without an identity snapshot are labelled as legacy. Existing financial source images and the live database stay outside the distributable. The team directory can include state and city. The running balance separates held and rejected amounts from approved deductions. Only a signatory can record an evidenced overpayment as a recovery due. A confirmed excess never initiates a collection or bank transfer. The existing role and team restrictions apply. Batch and reconciliation writes are authenticated at `POST /api/payment-batches`, `POST /api/payment-batches/{id}` and `POST /api/wage-checks`. A statement downloads from `GET /api/statements/{id}/xlsx`. The review screen also supports printing to PDF.
+
 ## First use
 
 1. Select **Set up workspace** and create the first named signatory login. This account can administer the workspace, check records and authorize payments. The application starts with an empty database.

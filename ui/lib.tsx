@@ -8,8 +8,8 @@ export async function api(path:string,data?:any){
 }
 export const dateStr=(dt=new Date())=>[dt.getFullYear(),String(dt.getMonth()+1).padStart(2,'0'),String(dt.getDate()).padStart(2,'0')].join('-');
 export function shortDate(d){return d?new Date(d.slice(0,10)+'T12:00:00').toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):'—'}
-export function money(v){const [a,b]=String(v??'0').split('.');return '₹'+BigInt(a||'0').toLocaleString('en-IN')+(b?'.'+b:'')}
-export function sum(values){const scale=Math.max(0,...values.map(v=>(String(v).split('.')[1]||'').length));const n=values.reduce((a,v)=>{let [h,f='']=String(v).split('.');return a+BigInt(h+f.padEnd(scale,'0'))},0n);let s=String(n).padStart(scale+1,'0');return scale?s.slice(0,-scale)+'.'+s.slice(-scale):s}
+export function money(v){const [a,b]=String(v??'0').split('.');return (a.startsWith('-')?'−₹':'₹')+BigInt(a.replace('-','')||'0').toLocaleString('en-IN')+(b?'.'+b:'')}
+export function sum(values){const scale=Math.max(0,...values.map(v=>(String(v).split('.')[1]||'').length));const n=values.reduce((a,v)=>{let [h,f='']=String(v).split('.');return a+BigInt(h+f.padEnd(scale,'0'))},0n);const negative=n<0n;let s=String(negative?-n:n).padStart(scale+1,'0');return (negative?'-':'')+(scale?s.slice(0,-scale)+'.'+s.slice(-scale):s)}
 export const formData=e=>Object.fromEntries(new FormData(e.currentTarget).entries());
 export function Field({label,name,type='text',options,required=true,value,onChange,placeholder,initial,min,full=false}:any){
  const props:any={name,required,onChange,placeholder,defaultValue:initial};if(value!==undefined){props.value=value;delete props.defaultValue}

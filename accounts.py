@@ -1,5 +1,6 @@
 from decimal import Decimal
 from database import *
+from worksheets import hydrate_header, hydrate_lines, save_header, save_line
 
 def finance(u):
     require(u["role"] in FINANCE,"An Accounts or Signatory login is required.")
@@ -24,7 +25,7 @@ def person_create(db,u,p):
     if role in FIELD_ROLES: require(pcs and one(db,"SELECT role FROM person WHERE id=?",(pcs,))["role"]=="PCS","Choose the responsible PCS.")
     else: pcs=None
     if role in FINANCE: sign(u)
-    ident=insert(db,"person",name=name,role=role,pcs=pcs,ulb=clean(p.get("ulb")))
+    ident=insert(db,"person",name=name,role=role,pcs=pcs,ulb=clean(p.get("ulb")),state=clean(p.get("state")),city=clean(p.get("city")))
     if p.get("login"):
         insert(db,"account",person=ident,login=clean(p["login"],80),password=password_hash(p.get("password","")))
     audit(db,u["id"],"Added team member","person",ident)
@@ -72,6 +73,7 @@ def create_claim(db,u,p):
     items=p.get("lines") or []
     require(0<len(items)<=200,"Add between 1 and 200 lines.")
     ident=insert(db,"claim",kind=kind,person=person["id"],pcs=pcs,ulb=ulb,beneficiary=p.get("beneficiary") or None,start=start,end=end,title=title,stage="Submitted",creator=u["id"],created=now())
+    save_header(db,ident,person,ulb,start,end,pcs,p.get("submitted"))
     for item in items: add_line(db,u,ident,item,start,end,ulb,kind)
     for did in p.get("documents",[]):
         allow_doc(db,u,did)
@@ -94,7 +96,12 @@ def add_line(db,u,cid,item,start,end,ulb,kind):
     require(gross>0,"A line must have a positive amount.")
     # Bound stored values without rounding products to paise.
     gross=amount(fmt(gross))
-    rid,allowed=apply_rate(db,cat,ulb,when,qty,gross)
+    fields=item.get("fields") or {}
+    rate_qty=qty
+    if kind=="Expenses" and isinstance(fields,dict):
+        distance=fields.get("tracko_km") if cat.casefold()=="petrol" else fields.get("distance_km") if cat.casefold()=="auto" else None
+        if distance not in ("",None):rate_qty=amount(distance)
+    rid,allowed=apply_rate(db,cat,ulb,when,rate_qty,gross)
     did=item.get("source") or None; loc=clean(item.get("locator"))
     if did:
         allow_doc(db,u,did)
@@ -102,16 +109,34 @@ def add_line(db,u,cid,item,start,end,ulb,kind):
             dupe=db.execute("SELECT c.id FROM line l JOIN claim c ON c.id=l.claim WHERE l.source=? AND l.locator=? AND c.stage!='Rejected'",(did,loc)).fetchone()
             require(not dupe,"This source line is already linked to a claim.")
         db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)",(cid,did))
-    insert(db,"line",claim=cid,date=when,category=cat,description=clean(item.get("description")),qty=fmt(qty),unit_rate=fmt(rate),basis=basis,gross=fmt(gross),rate_id=rid,allowed=allowed,source=did,locator=loc,work_id=clean(item.get("work_id")),work_count=fmt(amount(item["work_count"])) if item.get("work_count") else "",identity_note=clean(item.get("identity_note")))
+    lid=insert(db,"line",claim=cid,date=when,category=cat,description=clean(item.get("description")),qty=fmt(qty),unit_rate=fmt(rate),basis=basis,gross=fmt(gross),rate_id=rid,allowed=allowed,source=did,locator=loc,work_id=clean(item.get("work_id")),work_count=fmt(amount(item["work_count"])) if item.get("work_count") else "",identity_note=clean(item.get("identity_note")))
+    insert(db,"original_line",line=lid,amount=fmt(gross))
+    save_line(db,lid,cid,item,kind,start,end,lambda did: allow_doc(db,u,did))
 
 def detail(db,u,cid):
     c=one(db,"SELECT * FROM claim WHERE id=?",(cid,)); require(visible(u,c),"This claim belongs to another team.")
     c.update(balances(db,cid))
     c["lines"]=rows(db,"SELECT l.*,r.start rate_date,r.value policy_rate FROM line l LEFT JOIN rate r ON r.id=l.rate_id WHERE l.claim=?",(cid,))
+    hydrate_header(db,c)
+    hydrate_lines(db,c)
+    for l in c["lines"]:
+        original=db.execute("SELECT amount FROM original_line WHERE line=?",(l["id"],)).fetchone()
+        l["original_claimed"]=original[0] if original else None
+        l["checks"]=rows(db,"SELECT w.*,p.name reviewer_name FROM wage_check w JOIN person p ON p.id=w.reviewer WHERE w.line=? ORDER BY w.id DESC",(l["id"],)) if c["kind"]=="Wages" else []
+        for check in l["checks"]:
+            for key in ("field","system"):
+                rate=check[key+"_rate"]
+                units=check[key+"_count"] if l["basis"]=="Per plate" else check["pay_units"] if l["basis"] in {"Per day","Per unit"} else None
+                check[key+"_gross"]=fmt(Decimal(rate)*Decimal(units)) if rate is not None and units is not None else None
+                check[key+"_gross_difference"]=fmt(Decimal(l["gross"])-Decimal(check[key+"_gross"])) if check[key+"_gross"] is not None else None
     c["deduction_rows"]=rows(db,"SELECT d.*,p.name reviewer_name,a.name approver_name,s.name source_name FROM deduction d JOIN line l ON l.id=d.line JOIN person p ON p.id=d.reviewer LEFT JOIN person a ON a.id=d.approver JOIN document s ON s.id=d.source WHERE l.claim=?",(cid,))
     c["evidence"]=rows(db,"SELECT d.id,d.name,d.status FROM evidence e JOIN document d ON d.id=e.doc JOIN person o ON o.id=d.owner WHERE e.claim=? AND (? OR o.id=? OR o.pcs=?)",(cid,u["role"] in FINANCE,u["id"],u["id"]))
     c["payments"]=rows(db,"SELECT p.id,p.type,p.date,p.ref,a.amount FROM allocation a JOIN payment p ON p.id=a.payment WHERE a.claim=?",(cid,))
     c["history"]=rows(db,"SELECT a.event,a.detail,a.time,p.name FROM audit a LEFT JOIN person p ON p.id=a.actor WHERE a.entity='claim' AND a.entity_id=? ORDER BY a.id DESC",(cid,))
+    if c["kind"]=="Advances":
+        c["previous_advances"]=rows(db,"SELECT date,amount,ref FROM payment WHERE person=? AND type='Advance issued' AND date<=? ORDER BY date DESC,id DESC LIMIT 5",(c["person"],c["submitted"]))
+        c["previous_expense"]=rows(db,"SELECT claim AS id,submitted FROM sheet_header WHERE claim IN (SELECT id FROM claim WHERE person=? AND kind='Expenses' AND id<?) ORDER BY submitted DESC LIMIT 1",(c["person"],cid))
+        for prior in c["previous_expense"]:prior["amount"]=balances(db,prior["id"])["gross"]
     c["flags"]=[]
     if any(l["work_id"] and not l["identity_note"] for l in c["lines"]):
         c["flags"].append("Confirm the source work ID against the actual worker.")
@@ -126,10 +151,17 @@ def detail(db,u,cid):
 def claim_action(db,u,cid,p):
     c=detail(db,u,cid); action=p.get("action"); note=clean(p.get("note"))
     require(str(c["version"])==str(p.get("version")),"This record changed. Reopen it before continuing.")
-    open_stage=c["stage"] not in {"Approved","Rejected","Paid"}
+    open_stage=c["stage"] in {"Submitted","Verified","On hold"}
     if action=="Evidence":
         require(open_stage,"This record is closed."); did=p["source"]; allow_doc(db,u,did)
         db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)",(cid,did))
+    elif action=="Review line":
+        finance(u); require(open_stage and note,"Review an open sheet and enter your reason.")
+        line=one(db,"SELECT * FROM line WHERE id=? AND claim=?",(p["line"],cid))
+        decision=p.get("decision")
+        require(decision in {"Accepted","On hold","Clarification requested","Rejected"},"Choose a line decision.")
+        db.execute("INSERT INTO line_review VALUES(?,?,?,?,?) ON CONFLICT(line) DO UPDATE SET decision=excluded.decision,note=excluded.note,reviewer=excluded.reviewer,reviewed=excluded.reviewed",(line["id"],decision,note,u["id"],now()))
+        note=f"Line {line['id']} · {decision} · {note}"
     elif action=="Payee":
         finance(u); require(open_stage,"This record is closed.")
         db.execute("UPDATE claim SET beneficiary=? WHERE id=?",(p["beneficiary"],cid))
@@ -142,8 +174,12 @@ def claim_action(db,u,cid,p):
         allowed=None
         if l["rate_id"]:
             r=one(db,"SELECT * FROM rate WHERE id=?",(l["rate_id"],))
-            cap=Decimal(r["value"])*(Decimal(l["qty"]) if r["method"]=="Per unit" else 1)
-            if r["method"]=="Capped units": cap=Decimal(r["value"])*min(Decimal(l["qty"]),Decimal(r["max_qty"]))
+            meta=db.execute("SELECT fields FROM line_worksheet WHERE line=?",(l["id"],)).fetchone()
+            values=json.loads(meta["fields"]) if meta else {}
+            distance=values.get({"petrol":"tracko_km","auto":"distance_km"}.get(l["category"].casefold()))
+            units=Decimal(distance if distance is not None else l["qty"])
+            cap=Decimal(r["value"])*(units if r["method"]=="Per unit" else 1)
+            if r["method"]=="Capped units": cap=Decimal(r["value"])*min(units,Decimal(r["max_qty"]))
             allowed=fmt(min(n,cap))
         db.execute("UPDATE line SET gross=?,allowed=? WHERE id=?",(fmt(n),allowed,l["id"]))
         note=f"Line {l['id']} · {l['gross']} → {fmt(n)}. "+note
@@ -173,6 +209,8 @@ def claim_action(db,u,cid,p):
             finance(u); require(open_stage,"This record is closed.")
             if action=="Verify": require(c["stage"]=="Submitted","Submit or resume the record before verification.")
             if action=="Approve":
+                require(all((line["review"] or {}).get("decision") not in {"On hold","Clarification requested"} for line in c["lines"]),"Resolve held or unclear lines before authorizing this submission.")
+                require(Decimal(c["approved_net"])>0,"No positive amount remains to authorize.")
                 sign(u); require(c["stage"]=="Verified","Accounts verification is required.")
                 require(c["beneficiary"] and db.execute("SELECT 1 FROM mapping WHERE person=? AND beneficiary=?",(c["person"],c["beneficiary"])).fetchone(),"A verified employee–beneficiary mapping is required.")
                 require(not any(d["status"]=="Proposed" for d in c["deduction_rows"]),"Decide each proposed deduction first.")
@@ -186,7 +224,7 @@ def claim_action(db,u,cid,p):
             stage={"Verify":"Verified","Approve":"Approved","Hold":"On hold","Reject":"Rejected","Resume":"Submitted"}[action]
             db.execute("UPDATE claim SET stage=? WHERE id=?",(stage,cid))
     else: raise ValueError("Unknown action.")
-    if action in {"Payee","Propose deduction","Evidence","Approve deduction","Decline deduction","Correct amount"} and c["stage"]=="Verified":
+    if action in {"Review line","Payee","Propose deduction","Evidence","Approve deduction","Decline deduction","Correct amount"} and c["stage"]=="Verified":
         db.execute("UPDATE claim SET stage='Submitted' WHERE id=?",(cid,))
     db.execute("UPDATE claim SET version=version+1 WHERE id=?",(cid,))
     audit(db,u["id"],action,"claim",cid,note)
@@ -206,7 +244,8 @@ def record_payment(db,u,p):
     if did:
         document=allow_doc(db,u,did)
         require(not db.execute("SELECT 1 FROM payment p JOIN document d ON d.id=p.source WHERE d.digest=? AND (p.source_locator=? COLLATE NOCASE OR p.source_locator='' OR ?='')",(document["digest"],locator,locator)).fetchone(),"This payment evidence is already recorded. Select the existing transaction, or identify distinct source lines for separate payments.")
-    due=day(p["due"]) if typ=="Advance issued" and p.get("due") else None
+    from datetime import timedelta
+    due=(day(p["due"]) if p.get("due") else (date.fromisoformat(when)+timedelta(days=7)).isoformat()) if typ=="Advance issued" else None
     require(due is None or due>=when,"Due date precedes payment.")
     ident=insert(db,"payment",type=typ,person=who,beneficiary=ben,amount=fmt(n),date=when,ref=ref,purpose=desc,due=due,source=did,source_locator=locator,author=u["id"])
     if p.get("claim"): allocate(db,u,dict(payment=ident,claim=p["claim"],amount=fmt(n)))
@@ -229,9 +268,19 @@ def allocate(db,u,p):
         require(not db.execute("SELECT 1 FROM allocation a JOIN claim c ON c.id=a.claim WHERE a.payment=? AND c.kind='Advances'",(pm["id"],)).fetchone(),"This advance already has an issuance request.")
     n=amount(p["amount"],True)
     room=Decimal(pm["amount"]) if c["kind"]=="Advances" else unused(db,pm)
-    require(n<=room and n<=Decimal(c["balance"]),"Allocation exceeds the available payment or claim balance.")
+    excess=n>Decimal(c["balance"])
+    require(n<=room,"Allocation exceeds the available payment.")
+    if p.get("confirm_recovery") is True:require(excess,"A recovery requires an evidenced excess above the remaining balance.")
+    if excess:
+        require(p.get("confirm_recovery") is True and c["kind"] in {"Expenses","Wages","Fooding"},"Allocation exceeds the claim balance.")
+        sign(u)
+        require(clean(p.get("note")) and p.get("source"),"Provide the reason and evidence for a confirmed overpayment.")
+        allow_doc(db,u,p["source"])
+        db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)",(c["id"],p["source"]))
+        audit(db,u["id"],"Confirmed excess payment","claim",c["id"],f"{pm['ref']} · document {p['source']} · "+clean(p["note"]))
     db.execute("INSERT INTO allocation VALUES(?,?,?)",(pm["id"],c["id"],fmt(n)))
-    if n==Decimal(c["balance"]): db.execute("UPDATE claim SET stage='Paid' WHERE id=?",(c["id"],))
+    if excess: db.execute("UPDATE claim SET stage='Recovery due' WHERE id=?",(c["id"],))
+    elif n==Decimal(c["balance"]): db.execute("UPDATE claim SET stage='Paid' WHERE id=?",(c["id"],))
     db.execute("UPDATE claim SET version=version+1 WHERE id=?",(c["id"],))
     audit(db,u["id"],"Allocated payment","claim",c["id"],pm["ref"]+" · "+fmt(n))
     return c["id"]

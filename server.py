@@ -14,7 +14,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from accounts import *
 from intake import enqueue, extract, safe_archive, work, MAX_BYTES, EXT
-from comparison import compare
+from comparison import compare, save_wage_check
+from worksheets import demo_data, hydrate_header, provider
+from finance_ops import batches, create_batch, change_batch
 import httpx
 
 @asynccontextmanager
@@ -101,7 +103,15 @@ def state(db,u):
     claims=[c for c in rows(db,"SELECT * FROM claim ORDER BY id DESC") if visible(u,c)]
     for c in claims:
         c.update(balances(db,c["id"]))
-        c["categories"]=[r[0] for r in db.execute("SELECT DISTINCT category FROM line WHERE claim=?",(c["id"],))]
+        hydrate_header(db,c)
+        totals={}
+        for category,value in db.execute("SELECT category,gross FROM line WHERE claim=?",(c["id"],)):
+            totals[category]=totals.get(category,Decimal(0))+Decimal(value)
+        c["category_totals"]={k:fmt(v) for k,v in totals.items()}
+        c["categories"]=list(totals)
+        c["payment_status"]=("Recovery due" if Decimal(c["recoverable"])>0 else "Paid" if c["stage"]=="Paid" else "Partially Paid" if Decimal(c["allocated"])>0 else "Pending payment" if c["stage"]=="Approved" else "On hold" if c["stage"]=="On hold" else "Unpaid")
+        location=db.execute("SELECT state,city FROM person WHERE id=?",(c["person"],)).fetchone()
+        c.update(state=location["state"],city=location["city"])
     docs=rows(db,"SELECT id,name,owner,channel,received,status,error,json_extract(result,'$.kind') kind FROM document ORDER BY id DESC")
     ownids={p["id"] for p in people if p["id"]==u["id"] or p["pcs"]==u["id"]}
     if not fin:
@@ -111,7 +121,36 @@ def state(db,u):
     maps=[m for m in rows(db,"SELECT * FROM mapping") if fin or m["person"] in ownids]
     bids={m["beneficiary"] for m in maps}
     beneficiaries=[b for b in rows(db,"SELECT id,name,bank,substr(account_no,-4) last_four,ifsc FROM beneficiary") if fin or b["id"] in bids]
-    return dict(people=people,claims=claims,documents=docs,payments=payments,mappings=maps,beneficiaries=beneficiaries,rates=rows(db,"SELECT * FROM rate ORDER BY start DESC,category"),whatsapp=bool(os.environ.get("WA_TOKEN") and os.environ.get("WA_PHONE_ID") and os.environ.get("WA_APP_SECRET") and os.environ.get("WA_VERIFY_TOKEN")),model=os.environ.get("FIELDLEDGER_OLLAMA_MODEL",""))
+    directory=[dict(person=p["id"],ulb_name=p["ulb"],**provider.employee(p,p["ulb"],"","")) for p in people]
+    return dict(batches=batches(db,u) if fin else [],scanify=dict(mode="unconfigured",employees=directory),people=people,claims=claims,documents=docs,payments=payments,mappings=maps,beneficiaries=beneficiaries,rates=rows(db,"SELECT * FROM rate ORDER BY start DESC,category"),whatsapp=bool(os.environ.get("WA_TOKEN") and os.environ.get("WA_PHONE_ID") and os.environ.get("WA_APP_SECRET") and os.environ.get("WA_VERIFY_TOKEN")),model=os.environ.get("FIELDLEDGER_OLLAMA_MODEL",""))
+
+@app.post("/api/payment-batches")
+def new_batch(p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=create_batch(db,u,p))
+
+@app.post("/api/payment-batches/{bid}")
+def review_batch(bid:int,p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=change_batch(db,u,bid,p))
+
+@app.get("/api/wages/period-register")
+def wages_period_register(source:str="sample",u=Depends(user)):
+    from period_wages import read_register
+    from zipfile import BadZipFile
+    finance(u)
+    if source=="sample":
+        path=BASE.parent/"docs"/"Sample Wages Sheet.xlsx"
+        require(path.is_file(),"The local sample workbook is unavailable. Choose an uploaded workbook.")
+    else:
+        require(source.isdigit(),"Select an uploaded workbook.")
+        with connect() as db: item=allow_doc(db,u,int(source))
+        require(item["name"].lower().endswith(".xlsx"),"Select an XLSX workbook.")
+        path=DATA/"files"/item["digest"]
+    try: return read_register(path.read_bytes())
+    except (BadZipFile,KeyError,OSError) as e: raise ValueError("This wage workbook could not be read.") from e
+
+@app.get("/api/scanify/demo")
+def scanify_demo():
+    return demo_data()
 
 @app.get("/api/state")
 def getstate(u=Depends(user)):
@@ -174,25 +213,34 @@ def retry(did:int,u=Depends(user)):
     return dict(ok=True)
 
 @app.get("/api/export")
-def export(kind:str="All",start:str="",end:str="",pcs:str="",person:str="",ulb:str="",stage:str="",search:str="",format:str="csv",u=Depends(user)):
+def export(kind:str="All",start:str="",end:str="",pcs:str="",person:str="",ulb:str="",stage:str="",search:str="",employee_id:str="",total_code:str="",designation:str="",city:str="",region:str="",category:str="",payment_status:str="",format:str="csv",u=Depends(user)):
     from openpyxl import Workbook
     finance(u)
     with connect() as db:
         s=state(db,u); names={x["id"]:x["name"] for x in s["people"]}
         bank=kind=="Bank sheet"
         if bank: sign(u)
-        hdr=["Claim","Register","Employee","PCS","ULB","From","To","Description","Status","Claimed","Approved deductions","Allocated","Balance"]
+        hdr=["Claim","Register","Employee","PCS","ULB","From","To","Description","Status","Claimed","Approved deductions","Allocated","Balance","Employee ID","Total Code","Designation","Submitted date"]
         if bank: hdr+=["Beneficiary","Account number","IFSC","Bank"]
         data=[hdr]
         for c in s["claims"]:
             if kind not in {"All","Bank sheet",c["kind"]} or (start and c["end"]<start) or (end and c["start"]>end) or (pcs and str(c["pcs"])!=pcs) or (person and str(c["person"])!=person) or (ulb and ulb!=c["ulb"]) or (stage and stage!=c["stage"]): continue
-            if search and search.casefold() not in " ".join(str(v) for v in (c["title"],c["ulb"],names.get(c["person"]),c["kind"],c["stage"])).casefold(): continue
+            if any(value and c.get(key)!=value for key,value in {"employee_id":employee_id,"total_code":total_code,"designation":designation,"city":city,"state":region,"payment_status":payment_status}.items()) or (category and category not in c["categories"]):continue
+            if search and search.casefold() not in " ".join(str(v) for v in (c["title"],c["ulb"],names.get(c["person"]),c["kind"],c["stage"],c["employee_id"] or "",c["total_code"] or "")).casefold(): continue
             if bank and (c["stage"]!="Approved" or Decimal(c["balance"])<=0): continue
-            r=[c["id"],c["kind"],names.get(c["person"]),names.get(c["pcs"]),c["ulb"],c["start"],c["end"],c["title"],c["stage"],c["gross"],c["deductions"],c["allocated"],c["balance"]]
+            r=[c["id"],c["kind"],c["employee_name"],c["pcs_name"],c["ulb"],c["start"],c["end"],c["title"],c["stage"],c["gross"],c["deductions"],c["allocated"],c["balance"],c["employee_id"],c["total_code"],c["designation"],c["submitted"]]
             if bank:
                 b=one(db,"SELECT * FROM beneficiary WHERE id=?",(c["beneficiary"],)); require(b["account_no"] and b["ifsc"],"An approved beneficiary is missing bank details.")
                 r.extend([b["name"],b["account_no"],b["ifsc"],b["bank"]])
             data.append(["'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v for v in r])
+        if kind=="Payments":
+            data=[["Transaction reference","Payment type","Employee","ULB","Date","Amount","Available","Purpose","Settlement due"]]
+            for payment in s["payments"]:
+                worker=next(p for p in s["people"] if p["id"]==payment["person"])
+                if (start and payment["date"]<start) or (end and payment["date"]>end) or (person and str(worker["id"])!=person) or (pcs and str(worker["pcs"] or worker["id"])!=pcs) or (ulb and ulb!=worker["ulb"]):continue
+                if search and search.lower() not in " ".join([payment["ref"],payment["type"],payment["purpose"],worker["name"]]).lower():continue
+                row=[payment["ref"],payment["type"],worker["name"],worker["ulb"],payment["date"],payment["amount"],payment["unallocated"],payment["purpose"],payment["due"]]
+                data.append(["'"+v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v for v in row])
     if format=="xlsx":
         out=io.BytesIO(); wb=Workbook(); s=wb.active;s.title="Register"
         for r in data:s.append(r)
@@ -202,8 +250,18 @@ def export(kind:str="All",start:str="",end:str="",pcs:str="",person:str="",ulb:s
         out=io.StringIO(); csv.writer(out).writerows(data);raw=out.getvalue().encode("utf-8-sig");mime="text/csv";format="csv"
     return Response(raw,media_type=mime,headers={"Content-Disposition":f'attachment; filename="fieldledger-{kind.replace(" ","-")}.{format}"'})
 
+@app.get("/api/statements/{cid}/xlsx")
+def export_statement(cid:int,u=Depends(user)):
+    from statements import statement
+    with connect() as db: data=statement(detail(db,u,cid))
+    return Response(data,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":f'attachment; filename="FL-{cid:05d}.xlsx"'})
+
 @app.get("/api/health")
 def health(): return {"status":"ok"}
+
+@app.post("/api/wage-checks")
+def submit_wage_check(p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=save_wage_check(db,u,p))
 
 @app.post("/api/compare")
 def compare_sheets(p:dict,u=Depends(user)):
