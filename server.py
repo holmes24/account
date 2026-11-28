@@ -17,6 +17,11 @@ from intake import enqueue, extract, safe_archive, work, MAX_BYTES, EXT
 from comparison import compare, save_wage_check
 from worksheets import demo_data, hydrate_header, provider
 from finance_ops import batches, create_batch, change_batch
+from wage_approvals import (approve_wage_approval_sheet, create_wage_approval_sheet,
+                            download_wage_approval_sheet, get_wage_approval_sheet,
+                            list_wage_approval_sheets)
+from fooding_rosters import (create_roster, get_roster, list_rosters, roster_action,
+                             roster_xlsx)
 import httpx
 
 @asynccontextmanager
@@ -133,20 +138,24 @@ def review_batch(bid:int,p:dict,u=Depends(user)):
     with transaction() as db: return dict(id=change_batch(db,u,bid,p))
 
 @app.get("/api/wages/period-register")
-def wages_period_register(source:str="sample",u=Depends(user)):
+def wages_period_register(source:str="",u=Depends(user)):
     from period_wages import read_register
     from zipfile import BadZipFile
     finance(u)
-    if source=="sample":
-        path=BASE.parent/"docs"/"Sample Wages Sheet.xlsx"
-        require(path.is_file(),"The local sample workbook is unavailable. Choose an uploaded workbook.")
-    else:
-        require(source.isdigit(),"Select an uploaded workbook.")
-        with connect() as db: item=allow_doc(db,u,int(source))
-        require(item["name"].lower().endswith(".xlsx"),"Select an XLSX workbook.")
-        path=DATA/"files"/item["digest"]
+    require(source.isdigit(),"Select an uploaded XLSX workbook in Document inbox.")
+    with connect() as db: item=allow_doc(db,u,int(source))
+    require(item["name"].lower().endswith(".xlsx"),"Select an XLSX workbook.")
+    path=DATA/"files"/item["digest"]
     try: return read_register(path.read_bytes())
     except (BadZipFile,KeyError,OSError) as e: raise ValueError("This wage workbook could not be read.") from e
+
+@app.get("/api/wages/field-source")
+def wages_field_source(doc:int,u=Depends(user)):
+    from pathlib import Path
+    from field_wages import read_field_sheet
+    finance(u)
+    with connect() as db: item=allow_doc(db,u,doc)
+    return read_field_sheet((DATA/"files"/item["digest"]).read_bytes(),Path(item["name"]).suffix.lower())
 
 @app.get("/api/scanify/demo")
 def scanify_demo():
@@ -262,6 +271,61 @@ def health(): return {"status":"ok"}
 @app.post("/api/wage-checks")
 def submit_wage_check(p:dict,u=Depends(user)):
     with transaction() as db: return dict(id=save_wage_check(db,u,p))
+
+@app.get("/api/wage-approval-sheets")
+def wage_approval_sheets(u=Depends(user)):
+    with connect() as db: return list_wage_approval_sheets(db,u)
+
+@app.post("/api/wage-approval-sheets")
+def submit_wage_approval_sheet(p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=create_wage_approval_sheet(db,u,p))
+
+@app.get("/api/wage-approval-sheets/{sid}")
+def wage_approval_sheet(sid:int,u=Depends(user)):
+    with connect() as db: return get_wage_approval_sheet(db,u,sid)
+
+@app.get("/api/wage-approval-sheets/{sid}/xlsx")
+def export_wage_approval_sheet(sid:int,u=Depends(user)):
+    with connect() as db: doc=download_wage_approval_sheet(db,u,sid)
+    raw=(DATA/"files"/doc["digest"]).read_bytes()
+    return Response(raw,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition":f'attachment; filename="{doc["name"]}"'})
+
+@app.post("/api/wage-approval-sheets/{sid}/approve")
+def approve_wage_sheet(sid:int,p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=approve_wage_approval_sheet(db,u,sid,p))
+
+@app.get("/api/fooding-rosters")
+def fooding_rosters(week_start:str="",u=Depends(user)):
+    with connect() as db: return list_rosters(db,u,week_start)
+
+@app.post("/api/fooding-rosters")
+def new_fooding_roster(p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=create_roster(db,u,p))
+
+@app.get("/api/fooding-rosters/{rid}")
+def fooding_roster(rid:int,u=Depends(user)):
+    with connect() as db: return get_roster(db,u,rid)
+
+@app.post("/api/fooding-rosters/{rid}/action")
+def act_fooding_roster(rid:int,p:dict,u=Depends(user)):
+    with transaction() as db: return dict(id=roster_action(db,u,rid,p))
+
+@app.get("/api/fooding-rosters/{rid}/xlsx")
+def export_fooding_roster(rid:int,u=Depends(user)):
+    with connect() as db: roster=get_roster(db,u,rid)
+    raw=roster_xlsx(roster)
+    return Response(raw,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition":f'attachment; filename="Fooding-{roster["ulb"]}-{roster["week_start"]}.xlsx"'})
+
+@app.post("/api/wage-comparison.xlsx")
+def export_wage_comparison(p:dict,u=Depends(user)):
+    from statements import wage_comparison_sheet
+    finance(u)
+    comparisons=p.get("comparisons") or [p]
+    require(comparisons and all(all(k in item for k in ("field","system","approved_categories","field_total","system_total","ulb_match","period_match","mapping")) for item in comparisons),"Complete a source comparison before exporting the approval sheet.")
+    raw=wage_comparison_sheet(p)
+    return Response(raw,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":"attachment; filename=FieldLedger-wages-for-approval.xlsx"})
 
 @app.post("/api/compare")
 def compare_sheets(p:dict,u=Depends(user)):

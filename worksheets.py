@@ -23,7 +23,10 @@ PROPERTY_KEYS = ("h","s","l","d","m")
 DETAIL_FIELDS = {"unit", "bill_number", "bill_date", "vendor", "payment_method", "payer", "remarks",
                 "from_location", "to_location", "distance_km", "ticket_number", "mode",
                 "litres", "pump_rate", "tracko_km", "owner", "deposit", "item", "unit_price",
-                "meal", "days", "approved_share", "vehicle", "unit_count_source"}
+                "meal", "days", "approved_share", "vehicle", "unit_count_source", "department",
+                "last_advance_date", "last_advance_amount", "last_expense_submitted_date",
+                "last_expense_amount", "requested_period", "advance_purpose", "prior_advance_status",
+                "prior_expense_status"}
 FREQUENCIES = {"Regular wages": {"Daily","Weekly","Monthly","Work period"},
                "FE wages": {"Weekly","Monthly"}, "Scanning": {"Daily","Weekly","Monthly"}}
 
@@ -69,9 +72,10 @@ def save_line(db, lid, cid, item, kind, start, end, check_doc):
     fields=item.get("fields") or {}
     require(isinstance(fields,dict) and set(fields)<=DETAIL_FIELDS,"Unsupported worksheet fields.")
     fields={k:clean(v,500) for k,v in fields.items() if v not in ("",None)}
-    for key in ("distance_km","litres","pump_rate","tracko_km","unit_price","deposit","days","approved_share"):
+    for key in ("distance_km","litres","pump_rate","tracko_km","unit_price","deposit","days","approved_share","last_advance_amount","last_expense_amount"):
         if key in fields: fields[key]=fmt(amount(fields[key]))
-    if fields.get("bill_date"): fields["bill_date"]=day(fields["bill_date"])
+    for key in ("bill_date","last_advance_date","last_expense_submitted_date"):
+        if fields.get(key): fields[key]=day(fields[key])
     workers=count(item["workers"]) if item.get("workers") not in ("",None) else None
     require(workers is None or workers>0,"Number of workers must be positive.")
     insert(db,"line_worksheet",line=lid,frequency=freq,workers=workers,

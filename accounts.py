@@ -97,6 +97,34 @@ def add_line(db,u,cid,item,start,end,ulb,kind):
     # Bound stored values without rounding products to paise.
     gross=amount(fmt(gross))
     fields=item.get("fields") or {}
+    if kind=="Advances":
+        require(cat=="Advance request","Use the advance request line type.")
+        require(clean(item.get("description")) and qty>0,"Enter the requested item or service and a positive quantity.")
+        require(isinstance(fields,dict),"Complete the advance history check.")
+        require(all(clean(fields.get(k)) for k in ("department","requested_period","advance_purpose")),
+                "Enter the department, period this advance covers and its purpose.")
+        advance_status=clean(fields.get("prior_advance_status"))
+        expense_status=clean(fields.get("prior_expense_status"))
+        require(advance_status in {"No previous advance","Settled","Outstanding"},
+                "Check whether a previous advance exists and its status.")
+        require(expense_status in {"Submitted","Not submitted"},
+                "Check whether expenses for the previous advance were submitted.")
+        if advance_status=="No previous advance":
+            require(not fields.get("last_advance_date") and not fields.get("last_advance_amount"),
+                    "Clear previous advance date and amount when there was no earlier advance.")
+        else:
+            require(fields.get("last_advance_date") and fields.get("last_advance_amount"),
+                    "Enter the previous advance date and amount.")
+            require(amount(fields["last_advance_amount"])>0,"Previous advance amount must be positive.")
+            day(fields["last_advance_date"])
+        if expense_status=="Submitted":
+            require(fields.get("last_expense_submitted_date") and fields.get("last_expense_amount"),
+                    "Enter the previous expense submission date and amount.")
+            require(amount(fields["last_expense_amount"])>=0,"Previous expense amount cannot be negative.")
+            day(fields["last_expense_submitted_date"])
+        else:
+            require(not fields.get("last_expense_submitted_date") and not fields.get("last_expense_amount"),
+                    "Clear the previous expense date and amount when no expense was submitted.")
     rate_qty=qty
     if kind=="Expenses" and isinstance(fields,dict):
         distance=fields.get("tracko_km") if cat.casefold()=="petrol" else fields.get("distance_km") if cat.casefold()=="auto" else None

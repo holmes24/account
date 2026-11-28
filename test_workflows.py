@@ -21,7 +21,7 @@ class Workflows(unittest.TestCase):
         cls.context=TestClient(app)
         cls.api=cls.context.__enter__()
         cls.api.post("/api/setup",json=dict(name="Test signatory",login="owner",password="test-only-secret")).raise_for_status()
-        cls.pcs=cls.put("people",name="Test coordinator",role="PCS",ulb="Fixture ULB")
+        cls.pcs=cls.put("people",name="Test coordinator",role="PCS",ulb="Fixture ULB",login="coordinator",password="test-coordinator")
         cls.worker=cls.put("people",name="Test worker",role="FS",pcs=cls.pcs,ulb="Fixture ULB",login="worker",password="worker-only-secret")
         cls.payee=cls.put("beneficiaries",name="Different beneficiary",bank="Fixture Bank",ifsc="TEST0000001",account_no="000000001")
         cls.put("mappings",person=cls.worker,beneficiary=cls.payee,note="Verified test mapping")
@@ -94,6 +94,9 @@ class Workflows(unittest.TestCase):
         self.assertEqual(outsider.get("/api/state").status_code,401)
         outsider.post("/api/login",json={"login":"worker","password":"worker-only-secret"}).raise_for_status()
         self.assertEqual(outsider.post("/api/records/beneficiaries",json={"name":"Denied"}).status_code,400)
+        self.assertEqual(outsider.get("/api/wage-approval-sheets").status_code,400)
+        self.assertEqual(outsider.post("/api/wage-approval-sheets",json={}).status_code,400)
+        self.assertEqual(outsider.post("/api/wage-approval-sheets/1/approve",json={"version":1}).status_code,400)
         private=self.upload("private.txt",b"Unrelated private office file")
         self.assertEqual(outsider.get(f"/api/documents/{private}/original").status_code,400)
         self.assertEqual(outsider.get("/api/export").status_code,400)
@@ -110,6 +113,7 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.get(claim)["balance"],"13.04")
 
     def test_comparison_evidence_and_precision(self):
+        self.assertEqual(self.api.post("/api/compare",json={}).status_code,400)
         left=self.upload("field.csv",b"Worker,Count\nAlias One,5\nAlias One,5\nAlias Two,7\n")
         right=self.upload("scanify.csv",b"Worker,Count\nalias one,10\nAlias Two,8\nAlias Three,4\n")
         def columns(ident):
@@ -179,6 +183,69 @@ class Workflows(unittest.TestCase):
                  lines=[dict(category="FE wages",frequency="Daily",gross="40")])
         self.assertEqual(self.api.post("/api/records/claims",json=bad).status_code,400)
 
+    def test_advance_request_requires_prior_advance_and_expense_check(self):
+        base=dict(department="Field Operations",prior_advance_status="Outstanding",last_advance_date="2026-11-10",
+                  last_advance_amount="2500",prior_expense_status="Submitted",last_expense_submitted_date="2026-11-16",
+                  last_expense_amount="1800",requested_period="1–7 Dec 2026",advance_purpose="Travel and field supplies")
+        payload=dict(kind="Advances",person=self.worker,ulb="Fixture ULB",title="December field advance",
+                     start="2026-12-01",end="2026-12-07",lines=[dict(category="Advance request",basis="Claimed amount",
+                     qty="1",gross="1200",description="Travel and supplies",fields=base)])
+        invalid=dict(payload,lines=[dict(payload["lines"][0],fields={**base,"prior_expense_status":""})])
+        self.assertEqual(self.api.post("/api/records/claims",json=invalid).status_code,400)
+        response=self.api.post("/api/records/claims",json=payload)
+        self.assertEqual(response.status_code,200,response.text)
+        claim=self.get(response.json()["id"])
+        self.assertEqual(claim["lines"][0]["fields"]["last_advance_amount"],"2500")
+        self.assertEqual(claim["lines"][0]["fields"]["prior_expense_status"],"Submitted")
+
+    def test_period_register_uses_uploaded_workbook_not_missing_local_sample(self):
+        from period_wages import COLUMNS
+        workbook=Workbook();sheet=workbook.active;sheet.append(COLUMNS)
+        record=[None]*len(COLUMNS);record[0]=1;record[1]="Fixture Worker";record[3]="Fixture ULB"
+        record[19]="970";record[21]="1.11.2026 to 2.11.2026";sheet.append(record)
+        raw=io.BytesIO();workbook.save(raw)
+        uploaded=self.upload("period-fixture.xlsx",raw.getvalue())
+        self.assertEqual(self.api.get("/api/wages/period-register?source=sample").status_code,400)
+        response=self.api.get(f"/api/wages/period-register?source={uploaded}")
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()["records"][0]["cells"][1],"Fixture Worker")
+
+    def test_weekly_fooding_roster_lifecycle_and_export(self):
+        from datetime import date,timedelta
+        with connect() as db:payments_before=db.execute("SELECT COUNT(*) FROM payment").fetchone()[0]
+        start=date(2026,11,23)
+        days=[dict(date=(start+timedelta(days=i)).isoformat(),breakfast=i<5,lunch=i<5,dinner=i<4,reason="Approved leave" if i==5 else "") for i in range(7)]
+        payload=dict(person=self.worker,ulb="Fixture ULB",week_start=start.isoformat(),days=days,
+                     rates={"breakfast":"50","lunch":"80","dinner":"80"},source=self.doc,note="Fixture rates")
+        invalid=dict(payload,week_start="2026-11-24")
+        self.assertEqual(self.api.post("/api/fooding-rosters",json=invalid).status_code,400)
+        created=self.api.post("/api/fooding-rosters",json=payload)
+        self.assertEqual(created.status_code,200,created.text)
+        rid=created.json()["id"]
+        record=self.api.get(f"/api/fooding-rosters/{rid}").json()
+        self.assertEqual((record["gross"],record["payable"],record["status"]),("970","970","Draft"))
+        self.assertEqual(self.api.post("/api/fooding-rosters",json=payload).status_code,400)
+        self.api.post(f"/api/fooding-rosters/{rid}/action",json=dict(action="Submit",version=record["version"])).raise_for_status()
+        record=self.api.get(f"/api/fooding-rosters/{rid}").json()
+        self.assertEqual(record["status"],"Pending coordinator review")
+        self.assertEqual(self.api.post(f"/api/fooding-rosters/{rid}/action",json=dict(action="Confirm",version=record["version"],note="Wrong role")).status_code,400)
+        with TestClient(app) as coordinator:
+            coordinator.post("/api/login",json=dict(login="coordinator",password="test-coordinator")).raise_for_status()
+            coordinator.post(f"/api/fooding-rosters/{rid}/action",json=dict(action="Confirm",version=record["version"],note="Checked fixture attendance")).raise_for_status()
+        record=self.api.get(f"/api/fooding-rosters/{rid}").json()
+        self.api.post(f"/api/fooding-rosters/{rid}/action",json=dict(action="Approve",version=record["version"],note="Fixture approval")).raise_for_status()
+        record=self.api.get(f"/api/fooding-rosters/{rid}").json()
+        self.assertEqual(record["status"],"Approved")
+        self.assertEqual(record["payload"]["coordinator_confirmation"],"Checked fixture attendance")
+        self.assertEqual(record["payload"]["approval_note"],"Fixture approval")
+        export=self.api.get(f"/api/fooding-rosters/{rid}/xlsx")
+        self.assertEqual(export.status_code,200,export.text)
+        from openpyxl import load_workbook
+        book=load_workbook(io.BytesIO(export.content),data_only=True)
+        self.assertEqual(book.active["F11"].value,"Approved leave")
+        self.assertEqual(book.active["B19"].value,"Checked fixture attendance")
+        with connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM payment").fetchone()[0],payments_before)
+
     def test_payment_batch_approval_and_partial_settlement(self):
         cid=self.claim(category="Batch fixture")
         self.authorize(cid)
@@ -194,15 +261,18 @@ class Workflows(unittest.TestCase):
         self.assertEqual((batch["payment_status"],batch["remaining"]),("Partially Paid","15.05"))
 
     def test_three_way_wage_reconciliation(self):
-        cid=self.claim("Wages","Regular wages",basis="Per day",qty="2",unit_rate="400")
+        cid=self.claim("Wages","Regular wages",basis="Per plate",qty="2",unit_rate="400")
         c=self.get(cid)
         def source(name,content):return dict(doc=self.upload(name,content),sheet=1,key="A",count="B",first=2,last=2)
         p=dict(claim=cid,version=c["version"],line=c["lines"][0]["id"],field=source("submitted-worker.csv",b"ID,Count\nActual,119"),
                system=source("downloaded-worker.csv",b"ID,Count\nDownloaded,118"),field_key="Actual",system_key="Downloaded",
-               approved_count="119",field_rate="400",system_rate="390",note="Actual worker confirmed by coordinator")
-        self.api.post("/api/wage-checks",json=p).raise_for_status()
+               approved_count="119",field_rate="400",system_rate="390",sharing_note="individual",note="Actual worker confirmed by coordinator")
+        self.assertEqual(self.api.post("/api/wage-checks",json=p).status_code,400)
+        p["approved_count"]="118"
+        accepted=self.api.post("/api/wage-checks",json=p)
+        self.assertEqual(accepted.status_code,200,accepted.text)
         check=self.get(cid)["lines"][0]["checks"][0]
-        self.assertEqual((check["field_count"],check["system_count"],check["approved_count"]),("119","118","119"))
+        self.assertEqual((check["field_count"],check["system_count"],check["approved_count"]),("119","118","118"))
         self.assertEqual(self.api.post("/api/wage-checks",json=p).status_code,400)
 
     def test_recovery_requires_review_and_actual_company_payment(self):
@@ -226,6 +296,141 @@ class Workflows(unittest.TestCase):
         self.act(cid,"Review line",line=second["id"],decision="Accepted",note="Ticket checked")
         self.authorize(cid)
         self.assertEqual(self.get(cid)["balance"],"10.11")
+
+    def test_wage_approval_rechecks_sources_rounds_each_payee_and_exports(self):
+        import copy
+        from openpyxl import load_workbook
+        from period_wages import COLUMNS
+
+        workbook=Workbook();sheet=workbook.active;sheet.title="Wages"
+        sheet.append(COLUMNS)
+        def append_row(number,name,plates,rate):
+            values={"Sr. No.":number,"Name":name,"Staff / Contractor / Photographer / Supervisor":"Individuals",
+                    "ULB":"Fixture Panvel","No. of Persons":2,"Scanning (S)":0,"House Count (H/M)":plates,
+                    "Street Count (ST)":0,"Liquid Count (L)":0,"Dump Count (D)":0,"Slum Count plates (P)":0,
+                    "CT/PT/U Count":0,"Total Plates (P)":plates,"Average per plate (Incl. PG.)":rate,
+                    "Plates Amount":plates*rate,"Average per Scanning":0,"Scanning amount":0,"Photographer":0,
+                    "Local Supervisor Wages":0,"Net Amount":plates*rate,"Remark / Rate per day":"Per plate",
+                    "Submission Period":"01/11/26 to 02/11/26"}
+            sheet.append([values.get(column) for column in COLUMNS])
+        append_row(1,"Amit Lavate",797,7.5)
+        append_row(2,"Raju Londhe",789,8)
+        buf=io.BytesIO();workbook.save(buf)
+        accounts_doc=self.upload("Scanify-fixture.xlsx",buf.getvalue())
+
+        def compare_group(identity,payees,plates,row):
+            field={"doc":self.doc,"format":"manual","identity":identity,"ulb":"Fixture Panvel",
+                   "period":"1.11.2026 to 2.11.2026","persons":"2","payees":payees,
+                   "counts":{"h":str(plates),"s":"0","l":"0","d":"0","m":"0"},"reference":"fixture books"}
+            system={"doc":accounts_doc,"format":"accounts-register","m_mapping":"combined"}
+            automatic=self.api.post("/api/compare",json={"field":field,"system":system})
+            automatic.raise_for_status()
+            self.assertEqual(automatic.json()["suggested_row"],row)
+            system["row"]=row
+            result=self.api.post("/api/compare",json={"field":field,"system":system})
+            result.raise_for_status()
+            return result.json()
+
+        amit=compare_group("Amit Lavate",["Amit Lavate","Tanvi Pawar"],800,2)
+        raju=compare_group("Raju Londhe",["Raju Londhe","Jasbir Singh"],800,3)
+        self.assertEqual((amit["approved_total"],amit["per_person_amount"],amit["calculated_amount"]),("797","5978","11956"))
+        self.assertEqual((raju["approved_total"],raju["per_person_amount"],raju["calculated_amount"]),("789","6312","12624"))
+
+        forged=copy.deepcopy(amit)
+        forged["system"]["rate"]="999"
+        forged["system"]["categories"]["h"]="999999"
+        forged["approved_categories"]["h"]="999999"
+        forged["calculated_amount"]="999999999"
+        wrong_ulb=copy.deepcopy(raju)
+        wrong_ulb["field"]["ulb"]="Different ULB"
+        wrong_ulb["ulb_match"]=True
+        before_sheets=len(self.api.get("/api/wage-approval-sheets").json())
+        self.assertEqual(self.api.post("/api/wage-approval-sheets",json={"comparisons":[wrong_ulb]}).status_code,400)
+
+        with connect() as db:
+            before_claims=db.execute("SELECT COUNT(*) FROM claim").fetchone()[0]
+            before_payments=db.execute("SELECT COUNT(*) FROM payment").fetchone()[0]
+        created=self.api.post("/api/wage-approval-sheets",json={"comparisons":[forged,raju]})
+        created.raise_for_status();ident=created.json()["id"]
+        detail=self.api.get(f"/api/wage-approval-sheets/{ident}");detail.raise_for_status();detail=detail.json()
+        self.assertEqual(detail["status"],"Submitted")
+        self.assertEqual(len(detail["field_sources"]),1)
+        self.assertEqual(len(detail["accounts_sources"]),1)
+        self.assertEqual(detail["payload"]["comparisons"][0]["system"]["rate"],"7.5")
+        self.assertEqual(detail["payload"]["comparisons"][0]["approved_categories"]["h"],"797")
+        listed=next(x for x in self.api.get("/api/wage-approval-sheets").json() if x["id"]==ident)
+        self.assertEqual((listed["people"],listed["groups"],listed["plates"],listed["amount"]),(4,2,"1586","24580"))
+        excel=self.api.get(f"/api/wage-approval-sheets/{ident}/xlsx");excel.raise_for_status()
+        result_book=load_workbook(io.BytesIO(excel.content),data_only=True)
+        result_sheet=result_book["Wages for approval"]
+        self.assertEqual(result_sheet.freeze_panes,"A4")
+        self.assertEqual((result_sheet["N4"].value,result_sheet["P4"].value,result_sheet["N5"].value),(5978,11956,5978))
+        self.assertEqual((result_sheet["N6"].value,result_sheet["P6"].value,result_sheet["L8"].value,result_sheet["P8"].value),(6312,12624,1586,24580))
+        self.assertEqual(result_book["Source comparison"]["B2"].value,"Amit Lavate")
+        self.assertEqual((self.api.post(f"/api/wage-approval-sheets/{ident}/approve",json={"version":detail["version"],"note":"Fixture approval"}).status_code),200)
+        self.assertEqual(self.api.get(f"/api/wage-approval-sheets/{ident}").json()["status"],"Approved")
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM claim").fetchone()[0],before_claims)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM payment").fetchone()[0],before_payments)
+        self.assertEqual(len(self.api.get("/api/wage-approval-sheets").json()),before_sheets+1)
+
+    def test_wage_comparison_m_mapping_uses_street_slum_and_ctptu(self):
+        from period_wages import COLUMNS
+        workbook=Workbook();sheet=workbook.active;sheet.append(COLUMNS)
+        values={"Sr. No.":1,"Name":"M Count Worker","Staff / Contractor / Photographer / Supervisor":"Individual",
+                "ULB":"Fixture ULB","No. of Persons":1,"Scanning (S)":0,"House Count (H/M)":0,
+                "Street Count (ST)":2,"Liquid Count (L)":0,"Dump Count (D)":0,"Slum Count plates (P)":3,
+                "CT/PT/U Count":4,"Total Plates (P)":9,"Average per plate (Incl. PG.)":10,"Plates Amount":90,
+                "Net Amount":90,"Submission Period":"1.11.26 to 2.11.26"}
+        sheet.append([values.get(column) for column in COLUMNS]);buf=io.BytesIO();workbook.save(buf)
+        accounts_doc=self.upload("Scanify-M-fixture.xlsx",buf.getvalue())
+        field={"doc":self.doc,"format":"manual","identity":"M Count Worker","ulb":"Fixture ULB",
+               "period":"01/11/2026 to 02/11/2026","persons":"1","payees":["M Count Worker"],
+               "counts":{"h":"0","s":"0","l":"0","d":"0","m":"7"}}
+        response=self.api.post("/api/compare",json={"field":field,"system":{"doc":accounts_doc,"format":"accounts-register","m_mapping":"combined","row":2}})
+        response.raise_for_status();result=response.json()
+        self.assertEqual((result["system"]["categories"]["m"],result["approved_categories"]["m"],result["approved_total"]),("9","7","7"))
+
+    def test_structured_field_wage_sheet_reads_and_groups_daily_counts(self):
+        from period_wages import COLUMNS
+        workbook=Workbook();sheet=workbook.active
+        sheet.append(["Worker","ULB","Period","Persons","Date","H","S","L","D","M","Book Number"])
+        sheet.append(["Fixture worker","Fixture ULB","1.11.2026 to 2.11.2026",1,"2026-11-01",4,1,0,0,0,4001])
+        sheet.append([None,None,None,None,"2026-11-02",3,2,0,1,0,4002])
+        buf=io.BytesIO();workbook.save(buf);doc=self.upload("structured-field-counts.xlsx",buf.getvalue())
+        response=self.api.get(f"/api/wages/field-source?doc={doc}");response.raise_for_status()
+        record=response.json()["records"][0]
+        self.assertEqual(record["identity"],"Fixture worker")
+        self.assertEqual(record["counts"],{"h":"7","s":"3","l":"0","d":"1","m":"0"})
+        self.assertEqual(record["reference"],"4001, 4002")
+
+        account_book=Workbook();account_sheet=account_book.active;account_sheet.append(COLUMNS)
+        values={"Sr. No.":1,"Name":"Fixture worker","Staff / Contractor / Photographer / Supervisor":"Individual",
+                "ULB":"Fixture ULB","No. of Persons":1,"Scanning (S)":3,"House Count (H/M)":6,
+                "Street Count (ST)":0,"Liquid Count (L)":0,"Dump Count (D)":1,"Slum Count plates (P)":0,
+                "CT/PT/U Count":0,"Total Plates (P)":10,"Average per plate (Incl. PG.)":10,"Plates Amount":100,
+                "Net Amount":100,"Submission Period":"01/11/26 to 02/11/26"}
+        account_sheet.append([values.get(column) for column in COLUMNS]);account_buf=io.BytesIO();account_book.save(account_buf)
+        accounts_doc=self.upload("Scanify-field-source-fixture.xlsx",account_buf.getvalue())
+        field_config={"doc":doc,"format":"field-register","record_key":"1","identity":"Wrong name",
+                      "ulb":"Wrong ULB","period":"Wrong period","persons":"1","payees":["Fixture worker"],
+                      "counts":{"h":"999","s":"0","l":"0","d":"0","m":"0"}}
+        system_config={"doc":accounts_doc,"format":"accounts-register","m_mapping":"combined"}
+        match=self.api.post("/api/compare",json={"field":field_config,"system":system_config})
+        match.raise_for_status()
+        self.assertEqual(match.json()["suggested_row"],2)
+        system_config["row"]=2
+        result=self.api.post("/api/compare",json={"field":field_config,"system":system_config})
+        result.raise_for_status();comparison=result.json()
+        self.assertEqual((comparison["field"]["identity"],comparison["field"]["ulb"],comparison["field"]["categories"]["h"]),
+                         ("Fixture worker","Fixture ULB","7"))
+        self.assertEqual((comparison["approved_categories"]["h"],comparison["approved_total"]),("6","10"))
+        saved=self.api.post("/api/wage-approval-sheets",json={"comparisons":[comparison]})
+        saved.raise_for_status()
+        saved_detail=self.api.get(f"/api/wage-approval-sheets/{saved.json()['id']}").json()
+        saved_group=saved_detail["payload"]["comparisons"][0]
+        self.assertEqual(saved_group["field"]["format"],"field-register")
+        self.assertEqual((saved_group["field"]["categories"]["h"],saved_group["approved_total"],saved_group["calculated_amount"]),("7","10","100"))
 
 if __name__=="__main__":unittest.main(verbosity=2)
 
