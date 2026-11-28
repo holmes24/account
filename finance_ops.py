@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS payment_batch(id INTEGER PRIMARY KEY, name TEXT NOT N
  status TEXT NOT NULL, author INTEGER REFERENCES person, created TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS batch_item(batch INTEGER REFERENCES payment_batch, claim INTEGER REFERENCES claim,
  opening_balance TEXT NOT NULL, PRIMARY KEY(batch,claim));
+CREATE TABLE IF NOT EXISTS wage_approval_sheet(
+ id INTEGER PRIMARY KEY, ulb TEXT NOT NULL, period TEXT NOT NULL, status TEXT NOT NULL,
+ payload TEXT NOT NULL, workbook_doc INTEGER REFERENCES document, field_doc INTEGER REFERENCES document,
+ accounts_doc INTEGER REFERENCES document, author INTEGER REFERENCES person,
+ created TEXT NOT NULL, reviewer INTEGER REFERENCES person, reviewed TEXT, version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS wage_check(id INTEGER PRIMARY KEY,line INTEGER NOT NULL REFERENCES line,field_doc INTEGER REFERENCES document,
  system_doc INTEGER REFERENCES document,field_config TEXT NOT NULL,system_config TEXT NOT NULL,field_key TEXT,system_key TEXT,field_count TEXT,system_count TEXT,
  approved_count TEXT NOT NULL,field_rate TEXT,system_rate TEXT,approved_rate TEXT NOT NULL,pay_units TEXT NOT NULL,

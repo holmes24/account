@@ -71,7 +71,20 @@ def sheet_data(raw,ext):
     with safe_archive(raw): pass
     w=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
     try:
-        return [(s.title,list(s.iter_rows(max_row=min(s.max_row or 1,5000),max_col=min(s.max_column or 1,180),values_only=True))) for s in w.worksheets[:30]]
+        result=[]
+        for s in w.worksheets[:30]:
+            if s.max_row is None or s.max_column is None:
+                # Some workbook writers omit the worksheet dimension. In read-only
+                # mode that makes openpyxl assume a 1x1 sheet unless dimensions are reset.
+                s.reset_dimensions()
+                table=[]
+                for i,row in enumerate(s.iter_rows(values_only=True)):
+                    if i>=5000: break
+                    table.append(tuple(row[:180]))
+            else:
+                table=list(s.iter_rows(max_row=min(s.max_row,5000),max_col=min(s.max_column,180),values_only=True))
+            result.append((s.title,table))
+        return result
     finally: w.close()
 
 def parse_sheets(raw,ext):

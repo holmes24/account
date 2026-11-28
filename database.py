@@ -102,10 +102,12 @@ def init():
         db.executescript(WORKSHEET_SCHEMA)
         from finance_ops import SCHEMA as OPERATIONS_SCHEMA
         db.executescript(OPERATIONS_SCHEMA)
+        from fooding_rosters import SCHEMA as FOODING_SCHEMA
+        db.executescript(FOODING_SCHEMA)
         person_columns={r["name"] for r in db.execute("PRAGMA table_info(person)")}
         for name in ("state","city"):
             if name not in person_columns: db.execute(f"ALTER TABLE person ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
-        db.execute("PRAGMA user_version=6")
+        db.execute("PRAGMA user_version=7")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)
 
