@@ -15,6 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from accounts import *
 from intake import enqueue, extract, safe_archive, work, MAX_BYTES, EXT
 from comparison import compare, save_wage_check
+from regular_wage_reconciliation import reconcile_regular_wages
 from worksheets import demo_data, hydrate_header, provider
 from finance_ops import batches, create_batch, change_batch
 from wage_approvals import (approve_wage_approval_sheet, create_wage_approval_sheet,
@@ -330,6 +331,10 @@ def export_wage_comparison(p:dict,u=Depends(user)):
 @app.post("/api/compare")
 def compare_sheets(p:dict,u=Depends(user)):
     with connect() as db: return compare(db,u,p)
+
+@app.post("/api/regular-wage-reconciliation")
+def regular_wage_reconciliation(p:dict,u=Depends(user)):
+    with connect() as db: return reconcile_regular_wages(db,u,p)
 
 @app.get("/api/whatsapp")
 def verify(req:Request):
