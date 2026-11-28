@@ -432,5 +432,19 @@ class Workflows(unittest.TestCase):
         self.assertEqual(saved_group["field"]["format"],"field-register")
         self.assertEqual((saved_group["field"]["categories"]["h"],saved_group["approved_total"],saved_group["calculated_amount"]),("7","10","100"))
 
+    def test_regular_wage_reconciliation_checks_ulb_master_and_plate_amount(self):
+        field=self.upload("field-wages.csv",b"Name,ULB,Plate Total,Rate,Plate Amount,Net Amount\nAsha,ULB1,100,7.5,740,900\nAsha,ULB2,50,7.5,375,500\n")
+        scanify=self.upload("scanify-employees.csv",b"Employee Code,Employee Name,ULB,House,Liquid,Street,Dump,Master Plate Count\nE-01,Asha,ULB1,60,10,20,10,100\nE-01,Asha,ULB2,50,0,0,0,50\nE-02,Bob,ULB1,10,0,0,0,9\n")
+        spec=lambda doc,key,name,code,ulb,counts,first,last,master=None,components=None,rate=None,plate_amount=None,net_amount=None:dict(doc=doc,sheet=1,key=key,name=name,code=code,ulb=ulb,ulb_value="ULB1",counts=counts,first=first,last=last,master=master,components=components,rate=rate,plate_amount=plate_amount,net_amount=net_amount)
+        result=self.api.post("/api/regular-wage-reconciliation",json={"period_from":"2026-07-13","period_to":"2026-07-19","ulb_value":"ULB1","field":spec(field,"A","A",None,"B","C",2,3,rate="D",plate_amount="E",net_amount="F"),"system":spec(scanify,"B","B","A","C","H",2,4,"H","D,E,F,G")})
+        result.raise_for_status();data=result.json()
+        self.assertEqual({x["status"] for x in data["rows"]},{"Match","Missing from field sheet"})
+        asha=next(x for x in data["rows"] if x["employee_name"]=="Asha")
+        self.assertEqual((asha["employee_code"],asha["ulb"],asha["field"],asha["system"]),("E-01","ULB1","100","100"))
+        self.assertEqual((asha["field_rate"],asha["expected_plate_amount"],asha["field_plate_amount"],asha["plate_amount_difference"],asha["field_net_amount"],asha["pay_status"]),("7.5","750.0","740","-10.0","900","Plate amount mismatch"))
+        invalid=self.api.post("/api/regular-wage-reconciliation",json={"period_from":"2026-07-20","period_to":"2026-07-13","field":spec(field,"A","A",None,"B","C",2,3),"system":spec(scanify,"B","B","A","C","H",2,4)})
+        self.assertEqual(invalid.status_code,400)
+        self.assertTrue(any("component counts total 10 but master plate count is 9" in x for x in data["issues"]))
+
 if __name__=="__main__":unittest.main(verbosity=2)
 
