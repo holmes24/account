@@ -27,10 +27,12 @@ import httpx
 
 @asynccontextmanager
 async def lifespan(app):
+    import scanify
     init(); stop=threading.Event()
     worker=threading.Thread(target=work,args=(stop,),daemon=True); worker.start()
+    sync=threading.Thread(target=scanify.work,args=(stop,),daemon=True); sync.start()
     yield
-    stop.set(); worker.join(timeout=2)
+    stop.set(); worker.join(timeout=2); sync.join(timeout=2)
 
 app=FastAPI(title="FieldLedger Accounts API",version="1.0",lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1","testserver"]+([os.environ["FIELDLEDGER_HOST"]] if os.environ.get("FIELDLEDGER_HOST") else []))
@@ -78,6 +80,9 @@ def session(req:Request):
     try: who=user(req)
     except HTTPException: who=None
     return dict(setup=setup,user=who)
+
+from extensions import build_router
+app.include_router(build_router(user))
 
 @app.post("/api/setup")
 def setup(p:dict,req:Request):
@@ -156,7 +161,19 @@ def wages_field_source(doc:int,u=Depends(user)):
     from field_wages import read_field_sheet
     finance(u)
     with connect() as db: item=allow_doc(db,u,doc)
-    return read_field_sheet((DATA/"files"/item["digest"]).read_bytes(),Path(item["name"]).suffix.lower())
+    extension = Path(item["name"]).suffix.lower()
+    path = DATA/"files"/item["digest"]
+    if extension in {".png", ".jpg", ".jpeg", ".webp"}:
+        from PIL import Image
+        from intake import ocr
+        from field_wages import image_wage_drafts
+        cached = json.loads(item["result"] or "{}")
+        text = cached.get("text")
+        if text is None:
+            with Image.open(path) as image:
+                text = ocr(image)
+        return image_wage_drafts(text)
+    return read_field_sheet(path.read_bytes(), extension)
 
 @app.get("/api/scanify/demo")
 def scanify_demo():

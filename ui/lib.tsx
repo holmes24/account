@@ -7,7 +7,7 @@ export async function api(path:string,data?:any){
  const res=await fetch('/api/'+path,options);const body=await res.json();if(!res.ok)throw Error(typeof body.detail==='string'?body.detail:'Request could not be completed.');return body;
 }
 export const dateStr=(dt=new Date())=>[dt.getFullYear(),String(dt.getMonth()+1).padStart(2,'0'),String(dt.getDate()).padStart(2,'0')].join('-');
-export function shortDate(d){return d?new Date(d.slice(0,10)+'T12:00:00').toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):'—'}
+export function shortDate(d){if(!d)return '—';const m=String(d).slice(0,10).match(/^(\d{4})-(\d{2})-(\d{2})$/);return m?`${m[3]}/${m[2]}/${m[1]}`:String(d)}
 export function money(v){const [a,b]=String(v??'0').split('.');return (a.startsWith('-')?'−₹':'₹')+BigInt(a.replace('-','')||'0').toLocaleString('en-IN')+(b?'.'+b:'')}
 export function sum(values){const scale=Math.max(0,...values.map(v=>(String(v).split('.')[1]||'').length));const n=values.reduce((a,v)=>{let [h,f='']=String(v).split('.');return a+BigInt(h+f.padEnd(scale,'0'))},0n);const negative=n<0n;let s=String(negative?-n:n).padStart(scale+1,'0');return (negative?'-':'')+(scale?s.slice(0,-scale)+'.'+s.slice(-scale):s)}
 export const formData=e=>Object.fromEntries(new FormData(e.currentTarget).entries());
@@ -17,6 +17,6 @@ export function Field({label,name,type='text',options,required=true,value,onChan
 }
 export function Modal({title,sub,onClose,children,wide=false}:any){React.useEffect(()=>{let fn=e=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',fn);const prev=document.body.style.overflow;document.body.style.overflow='hidden';return()=>{window.removeEventListener('keydown',fn);document.body.style.overflow=prev}},[]);return <div className="veil"><section role="dialog" aria-modal="true" aria-label={title} className={'dialog '+(wide?'wide':'')}><header><div><h2>{title}</h2>{sub&&<p>{sub}</p>}</div><button className="iconbtn" onClick={onClose} aria-label="Close"><X/></button></header>{children}</section></div>}
 export function Empty({title,sub,action,icon:Icon=Inbox}:any){return <div className="empty"><div className="emptyIcon"><Icon size={25}/></div><strong>{title}</strong>{sub&&<p>{sub}</p>}{action}</div>}
-export const badge=v=><span className={'badge '+( ['Paid','Approved','Ready for review','Verified'].includes(v)?'good':['On hold','Needs attention','Proposed','Submitted','Awaiting approval'].includes(v)?'amber':'')}>{v}</span>
+export const badge=v=><span className={'badge '+( ['Paid','Approved','Ready for review','Verified','Connected','Configured'].includes(v)?'good':['On hold','Needs attention','Proposed','Submitted','Awaiting approval','Requires setup'].includes(v)?'amber':'')}>{v}</span>
 export function Form({onSave,children,label='Save',cancel}:any){const [error,setError]=useState(''),[busy,setBusy]=useState(false);return <form onSubmit={async e=>{e.preventDefault();if(busy)return;const d=formData(e);setBusy(true);setError('');try{await onSave(d)}catch(x){setError(x.message)}finally{setBusy(false)}}}><div className="formbody">{children}{error&&<p className="error full" role="alert">{error}</p>}</div><footer>{cancel&&<button type="button" className="soft" onClick={cancel}>Cancel</button>}<button className="primary" disabled={busy}>{busy?'Saving…':label}</button></footer></form>}
 

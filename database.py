@@ -13,7 +13,7 @@ getcontext().prec = 100
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("FIELDLEDGER_DATA", BASE / "data")).resolve()
 FIELD_ROLES = {"FS","LS","LSS","Field staff","Contractor","Photographer","FE","Vendor"}
-ROLES = {"Accounts", "Signatory", "PCS"} | FIELD_ROLES
+ROLES = {"Accounts", "Signatory", "PCS", "Auditor"} | FIELD_ROLES
 FINANCE = {"Accounts", "Signatory"}
 KINDS = {"Expenses", "Wages", "Fooding"}
 
@@ -107,7 +107,15 @@ def init():
         person_columns={r["name"] for r in db.execute("PRAGMA table_info(person)")}
         for name in ("state","city"):
             if name not in person_columns: db.execute(f"ALTER TABLE person ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
-        db.execute("PRAGMA user_version=7")
+        from scanify import SCHEMA as SCANIFY_SCHEMA
+        db.executescript(SCANIFY_SCHEMA)
+        from wage_comparisons import SCHEMA as COMPARISON_SCHEMA
+        db.executescript(COMPARISON_SCHEMA)
+        from expense_policies import SCHEMA as POLICY_SCHEMA
+        db.executescript(POLICY_SCHEMA)
+        from intake_review import SCHEMA as REVIEW_SCHEMA
+        db.executescript(REVIEW_SCHEMA)
+        db.execute("PRAGMA user_version=8")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)
 

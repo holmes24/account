@@ -1,0 +1,844 @@
+"""Scanify integration, wage comparison, expense policy, register and permission tests.
+
+All tests use an isolated temporary database and a mocked Scanify server. Passing
+these tests does not show that the live Scanify API works.
+"""
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import date
+from decimal import Decimal
+
+sandbox = tempfile.TemporaryDirectory(prefix="fieldledger-ext-tests-")
+os.environ["FIELDLEDGER_DATA"] = sandbox.name
+os.environ["SCANIFY_BACKOFF"] = "0"
+os.environ.pop("SCANIFY_TOKEN", None)
+
+import httpx
+from fastapi.testclient import TestClient
+from openpyxl import Workbook, load_workbook
+
+import scanify
+from server import app
+from database import connect
+
+TOKEN = "fixture-token-value-123"
+
+
+class FakeScanify:
+    """A mock provider. Each handler returns synthetic, anonymized data."""
+
+    def __init__(self):
+        self.calls = []
+        self.lock = threading.Lock()
+        self.ulbs = [{"Value": "3076", "Text": "Fixture Nagar Parishad"}, {"Value": "3098", "Text": "Sample Nagar Panchayat"},
+                     {"Value": "3196", "Text": "Demo Mahanagar Palika"}]
+        self.employees = {"3098": [{"qrEmpId": 13, "qrEmpName": "- Emp One"}, {"qrEmpId": 132, "qrEmpName": "Duplicate Name"},
+                                   {"qrEmpId": 113, "qrEmpName": "Duplicate Name"}, {"qrEmpId": 152, "qrEmpName": "Worker P"}],
+                          "3076": [{"qrEmpId": 11, "qrEmpName": "Example Worker"}]}
+        self.fail_apps = set()
+        self.fe = [{"date": "06/01/2026", "EmpCode": "SD1235", "EmpName": "HS Test", "EmpType": "Day", "ULB_Name": "IT Department", "Total": 4},
+                   {"date": "07/01/2026", "EmpCode": "SD1235", "EmpName": "HS Test", "EmpType": "Day", "ULB_Name": "IT Department", "Total": 4},
+                   {"date": "07/01/2026", "EmpCode": "SD1235", "EmpName": "HS Test", "EmpType": "Day", "ULB_Name": "IT Department", "Total": 4},
+                   {"date": "31/02/2026", "EmpCode": "SD1236", "EmpName": "FE Two", "EmpType": "Day", "ULB_Name": "IT Department", "Total": 1}]
+        self.house = [
+            {"qrEmpId": 152, "qrEmpName": "Worker P", "isActive": True, "isPartner": False, "HouseCount": 700, "PointCount": 0,
+             "DumpCount": 2, "LiquidCount": 30, "StreetCount": 57, "EMPCode": None, "MasterPlateCount": 5,
+             "StreetMasterPlateCount": 0, "LiquidMasterPlateCount": 0, "BloodGroup": "O+", "Address": "should not be stored", "LoginId": "x"},
+            {"qrEmpId": 132, "qrEmpName": "Duplicate Name", "isActive": True, "isPartner": False, "HouseCount": 650, "PointCount": 0,
+             "DumpCount": 0, "LiquidCount": 60, "StreetCount": 87, "EMPCode": None, "MasterPlateCount": 0,
+             "StreetMasterPlateCount": 0, "LiquidMasterPlateCount": 0},
+            {"qrEmpId": 113, "qrEmpName": "Duplicate Name", "isActive": True, "isPartner": False, "HouseCount": None, "PointCount": 0,
+             "DumpCount": 0, "LiquidCount": "x", "StreetCount": 3, "EMPCode": None, "MasterPlateCount": 0,
+             "StreetMasterPlateCount": 0},
+        ]
+        self.status = None
+        self.delay = 0
+        self.timeout = False
+
+    def __call__(self, request):
+        with self.lock:
+            self.calls.append(request)
+        if self.delay:
+            time.sleep(self.delay)
+        if self.timeout:
+            raise httpx.ReadTimeout("timed out", request=request)
+        if request.headers.get("authorization") != "Bearer " + TOKEN:
+            return httpx.Response(401, json={"Message": "Authorization has been denied"})
+        if self.status:
+            return httpx.Response(self.status, text="error")
+        path = request.url.path
+        if path.endswith("ListAllApp"):
+            return httpx.Response(200, json=self.ulbs)
+        if path.endswith("UserListByAppId"):
+            app_id = request.headers.get("appid")
+            if app_id in self.fail_apps:
+                return httpx.Response(500, text="server error")
+            return httpx.Response(200, json=self.employees.get(app_id, []))
+        if path.endswith("GetFEWorkDetailsData"):
+            return httpx.Response(200, json=self.fe)
+        if path.endswith("GetHouseScanifyDetailsData"):
+            return httpx.Response(200, json=self.house)
+        return httpx.Response(404)
+
+
+_FIXTURE = {}
+
+
+def tearDownModule():
+    if _FIXTURE:
+        _FIXTURE["context"].__exit__(None, None, None)
+    scanify.TRANSPORT = None
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if _FIXTURE:
+            for key, value in _FIXTURE.items():
+                setattr(cls, key, value)
+            return
+        cls.fake = FakeScanify()
+        scanify.TRANSPORT = httpx.MockTransport(cls.fake)
+        cls.context = TestClient(app)
+        cls.sig = cls.context.__enter__()
+        cls.sig.post("/api/setup", json=dict(name="Fixture Signatory", login="owner", password="test-only-secret")).raise_for_status()
+        cls.pcs = cls.put("people", name="Fixture Coordinator", role="PCS", ulb="Sample Nagar Panchayat", login="pcs", password="pcs-only-secret")
+        cls.acct_id = cls.put("people", name="Fixture Accounts", role="Accounts", ulb="", login="accounts", password="accounts-only-secret")
+        cls.w1 = cls.put("people", name="Worker A", role="FS", pcs=cls.pcs, ulb="Sample Nagar Panchayat", login="worker", password="worker-only-secret")
+        cls.w2 = cls.put("people", name="Worker B", role="FS", pcs=cls.pcs, ulb="Sample Nagar Panchayat")
+        cls.b1 = cls.put("beneficiaries", name="Worker A", bank="Fixture Bank", ifsc="TEST0000001", account_no="000000011")
+        cls.put("mappings", person=cls.w1, beneficiary=cls.b1, note="Fixture mapping")
+        cls.acct = cls.login("accounts", "accounts-only-secret")
+        cls.field = cls.login("worker", "worker-only-secret")
+        cls.coord = cls.login("pcs", "pcs-only-secret")
+        cls.doc = cls.upload("evidence.txt", b"Fixture evidence only")
+        for key in ("fake", "context", "sig", "pcs", "acct_id", "w1", "w2", "b1", "acct", "field", "coord", "doc"):
+            _FIXTURE[key] = getattr(cls, key)
+
+    @classmethod
+    def login(cls, name, password):
+        client = TestClient(app)
+        client.post("/api/login", json=dict(login=name, password=password)).raise_for_status()
+        return client
+
+    @classmethod
+    def put(cls, resource, client=None, **p):
+        r = (client or cls.sig).post("/api/records/" + resource, json=p)
+        r.raise_for_status()
+        return r.json()["id"]
+
+    @classmethod
+    def upload(cls, name, raw, client=None):
+        r = (client or cls.sig).post("/api/upload", files={"file": (name, raw)})
+        r.raise_for_status()
+        return r.json()["files"][0]["id"]
+
+    def ok(self, response):
+        self.assertLess(response.status_code, 300, response.text)
+        return response.json()
+
+    def wait(self, jid, client=None):
+        client = client or self.acct
+        for _ in range(200):
+            job = client.get(f"/api/scanify/jobs/{jid}").json()
+            if job["status"] not in {"Queued", "Running"}:
+                return job
+            time.sleep(0.05)
+        self.fail("Job did not finish")
+
+    def job(self, **p):
+        return self.wait(self.ok(self.acct.post("/api/scanify/jobs", json=p))["id"])
+
+    def configure(self):
+        if not scanify.token()[0]:
+            self.ok(self.sig.post("/api/integrations/scanify/token", json={"token": TOKEN}))
+
+    def sync_basics(self):
+        self.configure()
+        self.job(kind="ulbs")
+        self.job(kind="employees", app_id="3098")
+
+
+class ScanifyIntegration(Base):
+    def test_a_not_configured_and_token_is_never_exposed(self):
+        state = self.ok(self.acct.get("/api/integrations/scanify"))
+        if not state["token_configured"]:
+            self.assertEqual(state["state"], "Not configured")
+        self.assertNotEqual(self.acct.post("/api/integrations/scanify/token", json={"token": TOKEN}).status_code, 200,
+                            "Only a signatory may set the token")
+        self.configure()
+        body = self.acct.get("/api/integrations/scanify").text
+        self.assertNotIn(TOKEN, body)
+        self.assertTrue(json.loads(body)["token_configured"])
+        self.assertEqual(json.loads(body)["state"] in {"Not tested", "Cached data available", "Connected", "Last synchronization failed"}, True)
+
+    def test_authentication_failure_keeps_previous_data(self):
+        self.sync_basics()
+        before = self.acct.get("/api/scanify/ulbs").json()
+        self.ok(self.sig.post("/api/integrations/scanify/token", json={"token": "wrong-token-value"}))
+        job = self.job(kind="ulbs")
+        self.assertEqual(job["status"], "Failed")
+        self.assertIn("401", job["error"])
+        self.assertNotIn("wrong-token-value", json.dumps(job))
+        result = self.ok(self.acct.post("/api/integrations/scanify/test"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.acct.get("/api/integrations/scanify").json()["state"] in {"Last synchronization failed", "Cached data available"}, True)
+        self.assertEqual(self.acct.get("/api/scanify/ulbs").json(), before)
+        self.ok(self.sig.post("/api/integrations/scanify/token", json={"token": TOKEN}))
+        self.assertTrue(self.ok(self.acct.post("/api/integrations/scanify/test"))["ok"])
+        self.job(kind="ulbs")
+        self.assertEqual(self.acct.get("/api/integrations/scanify").json()["state"], "Connected")
+        with connect() as db:
+            dump = "\n".join(str(tuple(r)) for t in ("audit", "scanify_job", "integration_test", "integration_setting") for r in db.execute(f"SELECT * FROM {t}"))
+        self.assertNotIn(TOKEN, dump)
+        self.assertNotIn("Bearer", dump)
+
+    def test_ulb_import_duplicate_sync_rename_and_disappearance(self):
+        self.sync_basics()
+        ulbs = self.acct.get("/api/scanify/ulbs").json()
+        self.assertEqual({u["app_id"] for u in ulbs} >= {"3076", "3098", "3196"}, True)
+        self.ok(self.acct.post("/api/scanify/ulbs/3098", json={"relevant": True, "local_ulb": "Sample Nagar Panchayat"}))
+        count = len(self.acct.get("/api/scanify/snapshots?kind=ulbs").json())
+        self.job(kind="ulbs")
+        self.assertEqual(len(self.acct.get("/api/scanify/snapshots?kind=ulbs").json()), count, "Identical content creates no new snapshot")
+        self.assertEqual(len(self.acct.get("/api/scanify/ulbs").json()), len(ulbs), "No duplicate ULBs")
+        original = list(self.fake.ulbs)
+        self.fake.ulbs = [{"Value": "3098", "Text": "Sample Nagar Panchayat (renamed)"}, {"Value": "3076", "Text": "Fixture Nagar Parishad"}]
+        try:
+            self.job(kind="ulbs")
+        finally:
+            self.fake.ulbs = original
+        data = {u["app_id"]: u for u in self.acct.get("/api/scanify/ulbs").json()}
+        self.assertEqual(data["3098"]["name"], "Sample Nagar Panchayat (renamed)")
+        self.assertEqual(data["3098"]["relevant"], 1, "Local relevance survives a rename")
+        self.assertEqual(data["3098"]["local_ulb"], "Sample Nagar Panchayat")
+        self.assertIsNotNone(data["3196"]["missing_since"], "A ULB missing from the API is kept and marked")
+        self.assertEqual(self.acct.get("/api/scanify/ulbs?search=Mahanagar").json()[0]["app_id"], "3196")
+        self.job(kind="ulbs")
+        self.assertIsNone({u["app_id"]: u for u in self.acct.get("/api/scanify/ulbs").json()}["3196"]["missing_since"])
+
+    def test_employees_custom_header_and_duplicate_names(self):
+        self.sync_basics()
+        calls = [c for c in self.fake.calls if c.url.path.endswith("UserListByAppId")]
+        self.assertEqual(calls[-1].headers["AppId"], "3098")
+        self.assertEqual(calls[-1].headers["Authorization"], "Bearer " + TOKEN)
+        employees = self.acct.get("/api/scanify/employees?app_id=3098").json()
+        dup = [e for e in employees if e["name"] == "Duplicate Name"]
+        self.assertEqual(sorted(e["qr_emp_id"] for e in dup), [113, 132])
+        self.assertTrue(all(e["duplicate_name"] for e in dup))
+        self.job(kind="employees", app_id="3098")
+        self.assertEqual(len(self.acct.get("/api/scanify/employees?app_id=3098").json()), len(employees))
+
+    def test_partial_failure_across_relevant_ulbs(self):
+        self.sync_basics()
+        self.ok(self.acct.post("/api/scanify/ulbs/3098", json={"relevant": True}))
+        self.ok(self.acct.post("/api/scanify/ulbs/3076", json={"relevant": True}))
+        before = self.acct.get("/api/scanify/employees?app_id=3098").json()
+        self.fake.fail_apps = {"3098"}
+        try:
+            job = self.job(kind="employees")
+        finally:
+            self.fake.fail_apps = set()
+        self.assertEqual(job["status"], "Partially failed")
+        self.assertIn("3098", job["error"])
+        self.assertEqual(self.acct.get("/api/scanify/employees?app_id=3098").json(), before)
+        self.assertTrue(any(e["qr_emp_id"] == 11 for e in self.acct.get("/api/scanify/employees?app_id=3076").json()))
+        retry = self.wait(self.ok(self.acct.post(f"/api/scanify/jobs/{job['id']}/retry"))["id"])
+        self.assertEqual(retry["status"], "Succeeded")
+        self.assertEqual(retry["retry_of"], job["id"])
+
+    def test_identity_mapping_requires_confirmation_and_keeps_history(self):
+        self.sync_basics()
+        first = self.ok(self.acct.post("/api/scanify/identities", json=dict(app_id="3098", qr_emp_id=152, relation="Works under this ID", actual_name="Worker A",
+                                                                       person=self.w1, effective_from="2026-01-01", note="Supervisor confirmed by phone")))["id"]
+        self.assertNotEqual(self.field.post("/api/scanify/identities", json=dict(app_id="3098", qr_emp_id=152, relation="Self", actual_name="x", effective_from="2026-01-01", note="x")).status_code, 200)
+        listed = self.acct.get("/api/scanify/identities?app_id=3098&qr_emp_id=152").json()
+        self.assertEqual(listed[0]["status"], "Proposed")
+        self.assertEqual(listed[0]["scanify_name"], "Worker P", "The original Scanify name is preserved")
+        self.ok(self.acct.post(f"/api/scanify/identities/{first}", json=dict(decision="Confirm", note="Coordinator message ref 12")))
+        second = self.ok(self.acct.post("/api/scanify/identities", json=dict(app_id="3098", qr_emp_id=152, relation="Works under this ID", actual_name="Worker B",
+                                                                        person=self.w2, effective_from="2026-03-01", note="Change confirmed")))["id"]
+        self.ok(self.acct.post(f"/api/scanify/identities/{second}", json=dict(decision="Confirm", note="Coordinator message ref 19")))
+        rows = {r["id"]: r for r in self.acct.get("/api/scanify/identities?app_id=3098&qr_emp_id=152").json()}
+        self.assertEqual(rows[first]["effective_to"], "2026-02-28")
+        self.assertIsNone(rows[second]["effective_to"])
+        with connect() as db:
+            self.assertEqual([m["actual_name"] for m in scanify.identity_on(db, "3098", 152, "2026-02-01")], ["Worker A"])
+            self.assertEqual([m["actual_name"] for m in scanify.identity_on(db, "3098", 152, "2026-03-05")], ["Worker B"])
+            self.assertEqual(db.execute("SELECT name FROM scanify_employee WHERE app_id='3098' AND qr_emp_id=152").fetchone()[0], "Worker P")
+
+    def test_fe_import_dates_duplicates_and_headers(self):
+        self.sync_basics()
+        job = self.job(kind="fe_work", app_id="3098", from_date="2026-01-01", to_date="2026-11-23", search="")
+        self.assertEqual(job["status"], "Succeeded")
+        call = [c for c in self.fake.calls if c.url.path.endswith("GetFEWorkDetailsData")][-1]
+        self.assertEqual((call.headers["AppId"], call.headers["FromDate"], call.headers["ToDate"], call.headers["SearchString"]), ("3098", "2026-01-01", "2026-11-23", ""))
+        snap = self.acct.get(f"/api/scanify/snapshots/{job['snapshot']}").json()
+        dates = [r["work_date"] for r in snap["records"]]
+        self.assertIn("2026-01-06", dates)
+        self.assertIn(None, dates, "An impossible date is kept unparsed and flagged")
+        duplicates = [r for r in snap["records"] if any("Duplicate" in i for i in r["issues"])]
+        self.assertEqual(len(duplicates), 2, "Both duplicate rows are flagged, none discarded")
+        summary = {s["emp_code"]: s for s in snap["summary"]}
+        self.assertEqual(summary["SD1235"]["days"], 2)
+        self.assertEqual(summary["SD1235"]["total"], "4", "Flagged rows are excluded from the period total until reviewed")
+        raw = self.acct.get(f"/api/scanify/snapshots/{job['snapshot']}/xlsx")
+        self.assertEqual(raw.status_code, 200)
+        book = load_workbook(io.BytesIO(raw.content))
+        self.assertIn("Period summary", book.sheetnames)
+
+    def test_property_counts_validation_privacy_and_mapping(self):
+        self.sync_basics()
+        self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": ""}))
+        self.assertNotEqual(self.acct.post("/api/scanify/jobs", json=dict(kind="property_counts", app_id="3098", from_date="2026-01-01", to_date="2026-01-31")).status_code, 200,
+                            "The House Scanify URL must be configured first")
+        self.assertNotEqual(self.sig.post("/api/integrations/scanify/settings", json={"house_url": "http://scanify.example.com/api/Get/GetHouseScanifyDetailsData"}).status_code, 200)
+        self.assertNotEqual(self.acct.post("/api/integrations/scanify/settings", json={"house_url": "https://scanify.example.com/api/Get/GetHouseScanifyDetailsData"}).status_code, 200)
+        self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": "http://localhost:36926/api/Get/GetHouseScanifyDetailsData"}))
+        job = self.job(kind="property_counts", app_id="3098", from_date="2026-01-01", to_date="2026-01-31", user_id="-1")
+        self.assertEqual(job["status"], "Succeeded")
+        call = [c for c in self.fake.calls if c.url.path.endswith("GetHouseScanifyDetailsData")][-1]
+        self.assertEqual((call.headers["UserId"], call.headers["AppId"]), ("-1", "3098"))
+        with connect() as db:
+            payload = db.execute("SELECT payload FROM scanify_snapshot WHERE id=?", (job["snapshot"],)).fetchone()[0]
+        self.assertNotIn("BloodGroup", payload)
+        self.assertNotIn("should not be stored", payload)
+        snap = self.acct.get(f"/api/scanify/snapshots/{job['snapshot']}").json()
+        bad = next(r for r in snap["records"] if r["qr_emp_id"] == 113)
+        self.assertIsNone(bad["house"], "Missing counts stay empty, not zero")
+        self.assertIsNone(bad["liquid"])
+        self.assertTrue(any("LiquidMasterPlateCount is missing" in i for i in bad["issues"]))
+        good = next(r for r in snap["records"] if r["qr_emp_id"] == 152)
+        self.assertEqual(good["categories"]["M"]["status"], "Unmapped")
+        # Propose defaults; approval belongs to a signatory and fields cannot be double counted.
+        ids = self.ok(self.acct.post("/api/scanify/mappings", json={"load_defaults": True}))["ids"]
+        for mid in ids:
+            self.assertNotEqual(self.acct.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}).status_code, 200)
+            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve", "note": "Checked sample"}))
+        double = self.ok(self.acct.post("/api/scanify/mappings", json={"category": "M", "fields": ["StreetCount", "MasterPlateCount"], "note": "test"}))["id"]
+        self.assertEqual(self.sig.post(f"/api/scanify/mappings/{double}", json={"decision": "Approve"}).status_code, 400)
+        snap = self.acct.get(f"/api/scanify/snapshots/{job['snapshot']}").json()
+        good = next(r for r in snap["records"] if r["qr_emp_id"] == 152)
+        self.assertEqual((good["categories"]["H"]["value"], good["categories"]["S"]["value"], good["categories"]["M"]["status"]), (700, 57, "Unmapped"))
+        self.assertTrue(good["mapping_status"].startswith("Unmapped"))
+
+    def test_slow_response_timeout_and_overlapping_snapshots(self):
+        self.sync_basics()
+        self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": "http://localhost:36926/api/Get/GetHouseScanifyDetailsData", "retries": "1"}))
+        first = self.job(kind="property_counts", app_id="3098", from_date="2026-02-01", to_date="2026-02-28")
+        self.fake.delay = 0.6
+        try:
+            started = time.time()
+            jid = self.ok(self.acct.post("/api/scanify/jobs", json=dict(kind="property_counts", app_id="3098", from_date="2026-02-01", to_date="2026-02-28")))["id"]
+            self.assertLess(time.time() - started, 0.5, "Starting a sync does not wait for the provider")
+            time.sleep(0.2)
+            self.assertIn(self.acct.get(f"/api/scanify/jobs/{jid}").json()["status"], {"Queued", "Running"})
+            self.assertEqual(self.acct.get("/api/integrations/scanify").json()["state"], "Synchronizing")
+            self.wait(jid)
+        finally:
+            self.fake.delay = 0
+        before = len(self.fake.calls)
+        self.fake.timeout = True
+        try:
+            job = self.job(kind="property_counts", app_id="3098", from_date="2026-02-01", to_date="2026-02-28")
+        finally:
+            self.fake.timeout = False
+        self.assertEqual(job["status"], "Failed")
+        self.assertEqual(len(self.fake.calls) - before, 2, "One retry after a timeout")
+        current = [s for s in self.acct.get("/api/scanify/snapshots?kind=property_counts&app_id=3098").json() if s["from_date"] == "2026-02-01" and s["status"] == "Current"]
+        self.assertEqual([s["id"] for s in current], [first["snapshot"]], "A failed sync leaves the last good snapshot current")
+        overlap = self.job(kind="property_counts", app_id="3098", from_date="2026-02-15", to_date="2026-03-15")
+        detail = self.acct.get(f"/api/scanify/snapshots/{overlap['snapshot']}").json()
+        self.assertIn(first["snapshot"], [o["id"] for o in detail["overlaps"]], "Overlapping ranges are reported, not added together")
+        self.ok(self.sig.post("/api/integrations/scanify/settings", json={"retries": "2"}))
+
+    def test_excel_fallback_and_permissions(self):
+        self.sync_basics()
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Employee ID", "Employee Name", "House Count", "Street Count", "Liquid Count", "Dump Count", "Point Count",
+                      "Master Plate Count", "Street Master Plate Count", "Liquid Master Plate Count"])
+        sheet.append([501, "Import Worker", 100, 10, 5, 0, 0, 0, 0, 0])
+        sheet.append([502, "Import Worker", 90, "", 4, 0, 0, 0, 0, 0])
+        out = io.BytesIO()
+        book.save(out)
+        doc = self.upload("scanify-export.xlsx", out.getvalue(), self.acct)
+        result = self.ok(self.acct.post("/api/scanify/import", json=dict(kind="property_counts", doc=doc, app_id="3098", from_date="2026-04-01", to_date="2026-04-07")))
+        self.assertTrue(result["new"])
+        self.assertTrue(any("StreetCount is missing" in i for i in result["issues"]))
+        again = self.ok(self.acct.post("/api/scanify/import", json=dict(kind="property_counts", doc=doc, app_id="3098", from_date="2026-04-01", to_date="2026-04-07")))
+        self.assertEqual((again["id"], again["new"]), (result["id"], False), "Duplicate import protection")
+        snap = self.acct.get(f"/api/scanify/snapshots/{result['id']}").json()
+        self.assertEqual(snap["source"], "Excel import")
+        for client in (self.field, self.coord):
+            self.assertNotEqual(client.post("/api/scanify/jobs", json=dict(kind="ulbs")).status_code, 200)
+            self.assertNotEqual(client.get("/api/scanify/ulbs").status_code, 200)
+            self.assertNotEqual(client.get("/api/integrations/scanify").status_code, 200)
+
+    def test_request_validation(self):
+        self.configure()
+        for body in (dict(kind="fe_work", app_id="abc", from_date="2026-01-01", to_date="2026-01-02"),
+                     dict(kind="fe_work", app_id="3098", from_date="2026-02-01", to_date="2026-01-01"),
+                     dict(kind="property_counts", app_id="3098", from_date="2026-01-01", to_date="2026-01-02", user_id="all"),
+                     dict(kind="unknown")):
+            self.assertEqual(self.acct.post("/api/scanify/jobs", json=body).status_code, 400, body)
+        self.assertEqual(scanify.iso_from_provider("27/02/2026"), "2026-02-27")
+        self.assertIsNone(scanify.iso_from_provider("2026-02-27"))
+        with self.assertRaises(ValueError):
+            scanify.validate_ulbs({"not": "a list"})
+
+
+class WageComparisons(Base):
+    def team(self, label, counts, payees, accounts=None, **extra):
+        keys = ("h", "s", "l", "d", "m")
+        return dict(label=label, role="Team" if len(payees) > 1 else "Worker", basis="Per plate", field=dict(zip(keys, counts)),
+                    accounts=dict(zip(keys, accounts or counts)), rate_source="Accounts rate card 2026", payees=payees, **extra)
+
+    def manual(self, lines, **extra):
+        return {**dict(ulb="Sample Nagar Panchayat", period_from="2026-07-01", period_to="2026-07-07", wage_type="Regular wages",
+                       accounts_doc=self.doc, lines=lines), **extra}
+
+    def test_real_example_shared_teams_rounding_and_unique_plates(self):
+        body = self.manual([
+            self.team("Team 1", (700, 50, 30, 4, 5), [dict(name="Worker A", rate="8", person=self.w1), dict(name="Worker C", rate="8")], accounts=(710, 50, 31, 4, 5)),
+            self.team("Team 2", (700, 60, 30, 2, 5), [dict(name="Worker B", rate="7.50", person=self.w2), dict(name="Worker D", rate="7.50")]),
+        ])
+        result = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))
+        self.assertEqual([l["accepted_total"] for l in result["lines"]], [789, 797])
+        self.assertEqual([[p["amount"] for p in l["payees"]] for l in result["lines"]], [["6312", "6312"], ["5978", "5978"]])
+        self.assertEqual([p["unrounded"] for p in result["lines"][1]["payees"]], ["5977.50", "5977.50"])
+        self.assertEqual([l["proposed"] for l in result["lines"]], ["12624", "11956"])
+        self.assertEqual((result["unique_plates"], result["workers"], result["total"], result["blocking"]), ("1586", 4, "24580", 0))
+
+    def test_lower_count_per_category_and_accounts_rate(self):
+        body = self.manual([self.team("Worker X", (400, 50, 0, 0, 0), [dict(name="Worker X", rate="8")], accounts=(380, 70, 0, 0, 0),
+                                      field_rate="9", field_amount="3600")])
+        line = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))["lines"][0]
+        self.assertEqual((line["accepted"]["h"], line["accepted"]["s"], line["accepted_total"]), (380, 50, 430),
+                         "Grand totals are equal (450) but each category uses its lower count")
+        self.assertEqual(line["payees"][0]["amount"], "3440")
+        self.assertEqual(line["difference"], "-160")
+        self.assertTrue(any("Supervisor rate Rs.9 differs" in e for e in line["explanation"]))
+
+    def test_missing_counts_block_and_are_not_zero(self):
+        body = self.manual([dict(label="Worker Y", field=dict(h=10, s=None, l=0, d=0, m=0), accounts=dict(h=10, s=5, l=0, d=0, m=0),
+                                 rate_source="Rate card", payees=[dict(name="Worker Y", rate="8")])])
+        result = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))
+        self.assertIsNone(result["lines"][0]["accepted"]["s"])
+        self.assertGreater(result["blocking"], 0)
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        c = self.acct.get(f"/api/wage-comparisons/{cid}").json()
+        self.assertEqual(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=c["version"])).status_code, 400)
+
+    def test_snapshot_comparison_requires_mapping_and_identity(self):
+        self.configure()
+        self.job(kind="ulbs")
+        self.job(kind="employees", app_id="3098")
+        self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": "http://localhost:36926/api/Get/GetHouseScanifyDetailsData"}))
+        job = self.job(kind="property_counts", app_id="3098", from_date="2026-08-03", to_date="2026-08-09")
+        for mid in self.ok(self.acct.post("/api/scanify/mappings", json={"load_defaults": True}))["ids"]:
+            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}))
+        for m in self.acct.get("/api/scanify/mappings").json()["mappings"]:
+            if m["status"] == "Proposed" and m["category"] != "M":
+                self.sig.post(f"/api/scanify/mappings/{m['id']}", json={"decision": "Approve"})
+        line = dict(label="Team Aniket", qr_emp_id=132, actual_staff="Worker B", field=dict(h=640, s=90, l=60, d=0, m=0),
+                    rate_source="Rate card", payees=[dict(name="Worker B", rate="8", person=self.w2)])
+        body = dict(ulb="Sample Nagar Panchayat", app_id="3098", period_from="2026-08-03", period_to="2026-08-09", snapshot=job["snapshot"], lines=[line])
+        wrong = dict(body, period_to="2026-08-10")
+        self.assertEqual(self.acct.post("/api/wage-comparisons/preview", json=wrong).status_code, 400, "Snapshot period must match")
+        result = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))
+        issues = " ".join(result["issues"])
+        self.assertIn("M: no approved mapping", issues)
+        self.assertIn("Identity not confirmed", issues)
+        self.assertEqual((result["lines"][0]["accepted"]["h"], result["lines"][0]["accepted"]["s"]), (640, 87))
+        if self.acct.get("/api/scanify/mappings").json()["active"]["M"] is None:
+            mid = self.ok(self.acct.post("/api/scanify/mappings", json={"category": "M", "fields": ["MasterPlateCount"], "note": "Fixture decision for tests"}))["id"]
+            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}))
+        iid = self.ok(self.acct.post("/api/scanify/identities", json=dict(app_id="3098", qr_emp_id=132, relation="Works under this ID", actual_name="Worker B",
+                                                                     person=self.w2, effective_from="2026-08-01", note="Coordinator confirmed")))["id"]
+        self.ok(self.acct.post(f"/api/scanify/identities/{iid}", json=dict(decision="Confirm", note="Call ref 7")))
+        result = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))
+        self.assertEqual(result["blocking"], 0, result["issues"])
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        c = self.acct.get(f"/api/wage-comparisons/{cid}").json()
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=c["version"])))
+        snap = [s for s in self.acct.get("/api/scanify/snapshots?kind=property_counts").json() if s["id"] == job["snapshot"]][0]
+        self.assertEqual(snap["locked"], 1, "A snapshot used for approval is locked")
+
+    def test_approval_is_separate_from_claims_and_payments(self):
+        body = self.manual([self.team("Team 9", (100, 0, 0, 0, 0), [dict(name="Worker A", rate="8", person=self.w1, beneficiary=self.b1), dict(name="Unlinked Helper", rate="8")])],
+                           pcs=self.pcs, period_from="2026-09-01", period_to="2026-09-07")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        v = lambda: self.acct.get(f"/api/wage-comparisons/{cid}").json()["version"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=v())))
+        self.assertEqual(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v())).status_code, 400, "Coordinator confirmation first")
+        self.assertNotEqual(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Confirm", version=v(), note="ok")).status_code, 200)
+        self.ok(self.coord.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Confirm", version=v(), note="Counts match the field book")))
+        self.assertNotEqual(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v())).status_code, 200, "Signatory only")
+        with connect() as db:
+            claims_before = db.execute("SELECT count(*) FROM claim").fetchone()[0]
+            payments_before = db.execute("SELECT count(*) FROM payment").fetchone()[0]
+        self.ok(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v(), note="Approved")))
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM claim").fetchone()[0], claims_before, "Approval creates no claim")
+            self.assertEqual(db.execute("SELECT count(*) FROM payment").fetchone()[0], payments_before, "Approval records no payment")
+        self.assertEqual(self.acct.post(f"/api/wage-comparisons/{cid}", json=dict(body, version=v())).status_code, 400, "Approved sheets are not edited silently")
+        result = self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/claims", json=dict(version=v())))
+        self.assertEqual(len(result["created"]), 1)
+        self.assertIn("Unlinked Helper", result["skipped"][0])
+        claim = self.sig.get(f"/api/claims/{result['created'][0]}").json()
+        self.assertEqual((claim["stage"], claim["gross"]), ("Submitted", "800"))
+        self.assertEqual(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Revise", version=v(), note="change")).status_code, 400)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM payment").fetchone()[0], payments_before)
+        self.assertNotEqual(self.field.get(f"/api/wage-comparisons/{cid}").status_code, 200)
+
+    def test_revision_and_exports(self):
+        body = self.manual([self.team("Team R", (50, 5, 0, 0, 0), [dict(name="Worker R", rate="7.50")], accounts=(48, 5, 0, 0, 0))],
+                           period_from="2026-10-01", period_to="2026-10-07")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        v = lambda i: self.acct.get(f"/api/wage-comparisons/{i}").json()["version"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=v(cid))))
+        self.ok(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v(cid))))
+        raw = self.acct.get(f"/api/wage-comparisons/{cid}/xlsx")
+        self.assertEqual(raw.status_code, 200)
+        sheet = load_workbook(io.BytesIO(raw.content))["Comparison"]
+        values = [c.value for row in sheet.iter_rows() for c in row]
+        self.assertIn("Total Accepted Plates", values)
+        self.assertIn("Payment is recorded separately in Payments; this sheet is not a payment record.", values)
+        self.assertIn("398", values, "53 x 7.50 = 397.50 rounds half-up to 398")
+        document = self.acct.get(f"/api/wage-comparisons/{cid}/pdf")
+        self.assertTrue(document.content.startswith(b"%PDF"))
+        new = self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Revise", version=v(cid), note="Field book page 4 corrected")))["id"]
+        self.assertNotEqual(new, cid)
+        revised = dict(body, version=v(new))
+        revised["lines"][0]["field"]["h"] = 47
+        self.ok(self.acct.post(f"/api/wage-comparisons/{new}", json=revised))
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}").json()["status"], "Approved", "The original stays approved until the revision is approved")
+        self.ok(self.acct.post(f"/api/wage-comparisons/{new}/action", json=dict(action="Submit", version=v(new))))
+        self.ok(self.sig.post(f"/api/wage-comparisons/{new}/action", json=dict(action="Approve", version=v(new))))
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}").json()["status"], "Revised")
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{new}").json()["total"], "390")
+
+
+class ExpensePolicies(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        r = cls.acct.post("/api/policies", json={"load_reference": True})
+        r.raise_for_status()
+        cls.policies = {p["code"]: p for p in cls.acct.get("/api/policies").json()["policies"] if p["status"] == "Pending confirmation"}
+
+    def confirm(self, code, start="2026-01-01"):
+        current = [p for p in self.acct.get("/api/policies").json()["policies"] if p["code"] == code]
+        if any(p["status"] == "Confirmed" for p in current):
+            return
+        pid = next(p["id"] for p in current if p["status"] == "Pending confirmation")
+        self.assertNotEqual(self.acct.post(f"/api/policies/{pid}", json=dict(decision="Confirm", effective_from=start, note="x")).status_code, 200, "Signatory only")
+        self.ok(self.sig.post(f"/api/policies/{pid}", json=dict(decision="Confirm", effective_from=start, note="Approved by management, ref FIX-1")))
+
+    def evaluate(self, **line):
+        return self.ok(self.acct.post("/api/expenses/evaluate", json={"date": "2026-08-10", **line}))
+
+    def expense(self, lines, when=("2026-08-01", "2026-08-10"), person=None):
+        body = dict(kind="Expenses", person=person or self.w1, ulb="Sample Nagar Panchayat", beneficiary=self.b1, title="Fixture expense sheet",
+                    start=when[0], end=when[1], lines=lines)
+        return self.put("claims", client=self.acct, **body)
+
+    def test_a_pending_policies_are_not_applied(self):
+        self.assertIn("petrol_per_km", self.policies)
+        result = self.evaluate(category="Petrol", claimed="200", verified_km="80", has_evidence=True, date="2025-12-31")
+        self.assertIsNone(result["eligible"])
+        self.assertTrue(any("No confirmed" in i for i in result["issues"]))
+
+    def test_reference_example_petrol_deduction_is_proposed_until_approved(self):
+        self.confirm("petrol_per_km")
+        self.confirm("water_bottle")
+        self.confirm("auto_band_chart")
+        lines = [dict(date="2026-08-02", category="Petrol", gross="200", source=self.doc, description="Four local journeys of 20 km",
+                      fields=dict(tracko_km="80", distance_km="80", bill_number="PB-1001", vendor="Fixture Fuel", bill_date="2026-08-02")),
+                 dict(date="2026-08-03", category="Xerox", gross="180", source=self.doc, description="Copies"),
+                 dict(date="2026-08-04", category="Travelling", gross="2298", source=self.doc, description="Train and bus"),
+                 dict(date="2026-08-05", category="Water bottle", gross="120", description="Six days", fields=dict(days="6")),
+                 dict(date="2026-08-06", category="Auto", gross="240", description="Station to office", fields=dict(distance_km="22")),
+                 dict(date="2026-08-07", category="Other expenses", gross="290", source=self.doc, description="Courier")]
+        cid = self.expense(lines)
+        check = self.ok(self.acct.get(f"/api/claims/{cid}/policy-check"))
+        self.assertEqual(check["summary"]["claimed"], "3328")
+        petrol = next(l for l in check["lines"] if l["category"] == "Petrol")
+        self.assertEqual((petrol["eligible"], petrol["proposed_deduction"]), ("169.60", "30.40"))
+        other = next(l for l in check["lines"] if l["category"] == "Other expenses")
+        self.assertTrue(other["manual_review"], "Other expenses still need their own verification")
+        self.assertEqual(next(l for l in check["lines"] if l["category"] == "Auto")["eligible"], "240")
+        self.ok(self.acct.post(f"/api/claims/{cid}/policy-deductions", json=dict(version=check["version"], source=self.doc)))
+        claim = self.sig.get(f"/api/claims/{cid}").json()
+        proposed = [d for d in claim["deduction_rows"] if d["status"] == "Proposed"]
+        self.assertEqual([d["amount"] for d in proposed], ["30.40"])
+        self.assertEqual(claim["balance"], "3328", "A proposed deduction does not reduce the balance")
+        again = self.acct.get(f"/api/claims/{cid}/policy-check").json()
+        self.assertEqual(self.acct.post(f"/api/claims/{cid}/policy-deductions", json=dict(version=again["version"], source=self.doc)).status_code, 400, "No duplicate proposals")
+        self.assertNotEqual(self.acct.post(f"/api/claims/{cid}/action", json=dict(action="Approve deduction", deduction=proposed[0]["id"], version=claim["version"])).status_code, 200)
+        self.ok(self.sig.post(f"/api/claims/{cid}/action", json=dict(action="Approve deduction", deduction=proposed[0]["id"], version=claim["version"])))
+        self.assertEqual(self.sig.get(f"/api/claims/{cid}").json()["balance"], "3297.60")
+
+    def test_auto_band_boundaries(self):
+        self.confirm("auto_band_chart")
+        cases = {"1.50": "30", "1.51": "40", "2.50": "40", "2.51": "50", "10.50": "120", "23.50": "250", "0": "30"}
+        for km, expected in cases.items():
+            self.assertEqual(self.evaluate(category="Auto", claimed="500", claimed_km=km)["eligible"], expected, km)
+        self.assertEqual(self.evaluate(category="Auto", claimed="25", claimed_km="1.2")["eligible"], "25", "The lower of claim and band")
+        for km in ("23.51", "30", "2.505"):
+            result = self.evaluate(category="Auto", claimed="300", claimed_km=km)
+            self.assertIsNone(result["eligible"], km)
+            self.assertTrue(result["manual_review"])
+        self.assertTrue(self.evaluate(category="Auto", claimed="40", claimed_km="2", separate_auto=True)["manual_review"])
+
+    def test_policy_dates_and_car_authorization(self):
+        self.confirm("petrol_per_km")
+        pid = self.ok(self.acct.post("/api/policies", json=dict(code="petrol_per_km", params={"rate": "2.50"}, source_note="Revised petrol rate memo (fixture)")))["id"]
+        self.ok(self.sig.post(f"/api/policies/{pid}", json=dict(decision="Confirm", effective_from="2026-12-01", note="Memo FIX-2")))
+        self.assertEqual(self.evaluate(category="Petrol", claimed="500", verified_km="100", has_evidence=True, date="2026-11-30")["eligible"], "212.00")
+        self.assertEqual(self.evaluate(category="Petrol", claimed="500", verified_km="100", has_evidence=True, date="2026-12-02")["eligible"], "250.00")
+        self.confirm("car_per_km")
+        car = self.evaluate(category="Car travel", claimed="700", verified_km="100", has_evidence=True)
+        self.assertEqual(car["eligible"], "600")
+        self.assertTrue(car["manual_review"])
+        self.assertFalse(self.evaluate(category="Car travel", claimed="700", verified_km="100", has_evidence=True, authorization_ref="Director approval 4")["manual_review"])
+
+    def test_duplicate_bills_company_payments_and_accessories(self):
+        self.confirm("room_accessory")
+        line = dict(date="2026-08-03", category="Stationery", gross="450", source=self.doc, description="Registers",
+                    fields=dict(bill_number="INV-77", vendor="Fixture Stores", bill_date="2026-08-03"))
+        first = self.expense([line])
+        second = self.expense([dict(line, fields=dict(bill_number="inv 77", vendor="Fixture Stores", bill_date="2026-08-03"))], person=self.w2)
+        check = self.acct.get(f"/api/claims/{second}/policy-check").json()
+        self.assertTrue(any(f"FL-{first:05d}" in i for i in check["lines"][0]["issues"]), check["lines"][0]["issues"])
+        preview = self.evaluate(category="Stationery", claimed="450", bill_number="INV-77", vendor="Other vendor", bill_date="2026-08-03", has_evidence=True)
+        self.assertTrue(any("also appears" in i for i in preview["issues"]))
+        paid = self.evaluate(category="Transportation", claimed="10000", payer="Company QR", has_evidence=True)
+        self.assertEqual((paid["eligible"], paid["proposed_deduction"]), ("0", "10000"))
+        fan = self.evaluate(category="Room accessories", item="Fan", qty="3", claimed="3900", unit_price="1300", has_evidence=True)
+        self.assertEqual(fan["eligible"], "2500")
+        self.assertTrue(self.evaluate(category="Room accessories", item="Cooler", claimed="4000", has_evidence=True)["manual_review"])
+
+    def test_water_and_fooding_overlap(self):
+        self.confirm("water_bottle")
+        self.confirm("fooding_daily_rate")
+        self.expense([dict(date="2026-08-20", category="Fooding", basis="Claimed amount", gross="210", description="Travel day meals", fields=dict(days="1"))],
+                     when=("2026-08-20", "2026-08-20"))
+        water = self.expense([dict(date="2026-08-20", category="Water bottle", gross="20", description="One bottle", fields=dict(days="1"))],
+                             when=("2026-08-20", "2026-08-21"))
+        check = self.acct.get(f"/api/claims/{water}/policy-check").json()
+        self.assertTrue(any("Fooding also claimed" in i for i in check["lines"][0]["issues"]))
+        native = self.evaluate(category="Water bottle", claimed="20", days="1", native_place="yes")
+        self.assertEqual(native["eligible"], "0")
+        food = self.evaluate(category="Fooding", claimed="300", days="1", unit_rate="250")
+        self.assertIsNone(food["eligible"], "Rs.250 is not one of the confirmed SOP rates")
+        self.assertEqual(self.evaluate(category="Fooding", claimed="700", days="2", unit_rate="310")["eligible"], "620")
+
+
+class IntakeReview(Base):
+    def test_document_metadata_corrections_and_verification(self):
+        did = self.upload("expense whatsapp.txt", b"Expense sheet fixture: total 3328", self.acct)
+        dup = self.upload("copy of sheet.txt", b"Expense sheet fixture: total 3328", self.field)
+        review = self.ok(self.acct.get(f"/api/documents/{did}/review"))
+        self.assertEqual(review["meta"]["status"], "Unverified")
+        self.assertIn(dup, [d["id"] for d in review["duplicates"]], "Same file from another sender is flagged")
+        self.assertIn("sender", review["missing"])
+        self.assertEqual(self.acct.post(f"/api/documents/{did}/review", json=dict(action="Verify")).status_code, 400)
+        self.ok(self.acct.post(f"/api/documents/{did}/review", json=dict(sender="Field employee (fixture)", received_at="2026-11-12T16:01",
+                                                                        source_channel="WhatsApp (downloaded manually)", doc_type="Expense sheet",
+                                                                        ulb="Sample Nagar Panchayat", person=self.w1, period_from="2026-08-11", period_to="2026-08-20",
+                                                                        values={"total": "3328"})))
+        self.ok(self.acct.post(f"/api/documents/{did}/review", json=dict(values={"total": "3330"}, action="Verify")))
+        review = self.ok(self.acct.get(f"/api/documents/{did}/review"))
+        self.assertEqual(review["meta"]["status"], "Verified")
+        self.assertTrue(any(h["field"] == "value:total" and h["old"] == "3328" and h["new"] == "3330" for h in review["history"]))
+        self.assertEqual(self.acct.post(f"/api/documents/{did}/review", json=dict(sender="changed")).status_code, 400, "Verified details are not silently edited")
+        self.assertNotEqual(self.field.post(f"/api/documents/{dup}/review", json=dict(sender="x")).status_code, 200)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM claim WHERE title LIKE '%whatsapp%'").fetchone()[0], 0)
+
+
+class RegistersAndPayments(Base):
+    def approve(self, cid):
+        v = lambda: self.sig.get(f"/api/claims/{cid}").json()["version"]
+        self.ok(self.acct.post(f"/api/claims/{cid}/action", json=dict(action="Verify", version=v())))
+        self.ok(self.sig.post(f"/api/claims/{cid}/action", json=dict(action="Approve", version=v(), note="Fixture approval")))
+
+    def expense(self, gross, when="2026-06-10"):
+        return self.put("claims", client=self.acct, kind="Expenses", person=self.w1, ulb="Sample Nagar Panchayat", beneficiary=self.b1, title="Fixture claim",
+                        start=when, end=when, lines=[dict(date=when, category="Stationery", gross=gross, source=self.doc, description="Fixture")])
+
+    def payment(self, typ, amount, ref, when="2026-06-12", client=None, **extra):
+        extra = {"person": self.w1, "beneficiary": self.b1, **extra}
+        return self.put("payments", client=client or self.acct, type=typ, date=when, amount=amount, purpose="Fixture", ref=ref, **extra)
+
+    def test_advance_deadline_overdue_and_settlement(self):
+        person = self.put("people", name="Advance Holder", role="FS", pcs=self.pcs, ulb="Sample Nagar Panchayat")
+        bank = self.put("beneficiaries", name="Advance Holder", bank="Fixture Bank", ifsc="TEST0000002", account_no="000000022")
+        self.put("mappings", person=person, beneficiary=bank, note="Fixture mapping")
+        old = self.payment("Advance issued", "2000", "ADV-OLD-1", when="2026-01-05", person=person, beneficiary=bank)
+        fresh = self.payment("Advance issued", "1000", "ADV-NEW-1", when=date.today().isoformat(), person=person, beneficiary=bank)
+        reg = self.ok(self.acct.get("/api/registers/advances")).get("advances")
+        rows = {a["ref"]: a for a in reg}
+        self.assertEqual(rows["ADV-OLD-1"]["due"], "2026-01-12", "Seven days from actual issuance")
+        self.assertTrue(rows["ADV-OLD-1"]["overdue"])
+        self.assertFalse(rows["ADV-NEW-1"]["overdue"])
+        claim = self.put("claims", client=self.acct, kind="Expenses", person=person, ulb="Sample Nagar Panchayat", beneficiary=bank, title="Settlement",
+                         start="2026-01-10", end="2026-01-10", lines=[dict(date="2026-01-10", category="Stationery", gross="1500", source=self.doc, description="Fixture")])
+        self.approve(claim)
+        self.put("allocations", client=self.acct, payment=old, claim=claim, amount="1500")
+        rows = {a["ref"]: a for a in self.acct.get("/api/registers/advances").json()["advances"]}
+        self.assertEqual((rows["ADV-OLD-1"]["settled"], rows["ADV-OLD-1"]["outstanding"]), ("1500", "500"))
+        self.assertIn("Expenses submitted", rows["ADV-OLD-1"]["status"])
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM claim WHERE title LIKE '%salary%'").fetchone()[0], 0, "No automatic salary deduction")
+
+    def test_duplicate_references_partial_payments_and_allocation_limits(self):
+        claim = self.expense("1000")
+        self.approve(claim)
+        pay = self.payment("Bank payment", "600", "UTR-FIX-0001")
+        self.assertEqual(self.acct.post("/api/records/payments", json=dict(type="Bank payment", person=self.w1, beneficiary=self.b1, date="2026-06-12", amount="5", purpose="x", ref=" utr-fix-0001 ")).status_code, 409)
+        self.put("allocations", client=self.acct, payment=pay, claim=claim, amount="400")
+        self.assertEqual(self.acct.post("/api/records/allocations", json=dict(payment=pay, claim=claim, amount="300")).status_code, 400, "Cannot exceed what remains of the payment")
+        status = {p["ref"]: p for p in self.acct.get("/api/registers/payments").json()}
+        self.assertEqual((status["UTR-FIX-0001"]["status"], status["UTR-FIX-0001"]["unallocated"]), ("Partially allocated", "200"))
+        payable = {p["claim"]: p for p in self.acct.get("/api/registers/payables").json()}
+        self.assertEqual(payable[claim]["remaining"], "600")
+        employee = self.payment("Employee paid", "300", "QR-EMP-77")
+        self.assertNotEqual(self.acct.post("/api/records/allocations", json=dict(payment=employee, claim=claim, amount="300")).status_code, 200, "Employee QR never settles")
+        company = self.payment("Company QR", "600", "QR-CO-77")
+        self.put("allocations", client=self.acct, payment=company, claim=claim, amount="600")
+        self.assertEqual(self.sig.get(f"/api/claims/{claim}").json()["stage"], "Paid")
+        self.assertNotEqual(self.acct.post("/api/records/allocations", json=dict(payment=pay, claim=claim, amount="1")).status_code, 200, "No duplicate settlement")
+        status = {p["ref"]: p for p in self.acct.get("/api/registers/payments").json()}
+        self.assertTrue(status["QR-EMP-77"]["status"].startswith("Employee-paid"))
+
+    def test_dashboard_keeps_amounts_separate_and_reports_export(self):
+        claim = self.expense("750", when="2026-05-02")
+        self.approve(claim)
+        dash = self.ok(self.acct.get("/api/dashboard"))
+        metrics = {m["key"]: m for m in dash["metrics"]}
+        self.assertIn("approved_payable", metrics)
+        self.assertIn("paid", metrics)
+        self.assertNotEqual(metrics["approved_payable"]["value"], metrics["paid"]["value"])
+        for name in self.acct.get("/api/reports").json():
+            for fmt_ in ("json", "xlsx", "pdf"):
+                response = self.acct.get(f"/api/reports/{name}?format={fmt_}")
+                self.assertEqual(response.status_code, 200, f"{name} {fmt_}: {response.text[:200]}")
+            if fmt_ == "pdf":
+                self.assertTrue(response.content.startswith(b"%PDF"))
+        audit = self.ok(self.acct.get("/api/audit?search=Allocated"))
+        self.assertIsInstance(audit, list)
+
+    def test_unauthorized_financial_actions_and_auditor(self):
+        auditor = self.put("people", name="Fixture Auditor", role="Auditor", ulb="", login="auditor", password="auditor-only-secret")
+        self.assertNotEqual(self.acct.post("/api/records/people", json=dict(name="x", role="Auditor", login="aud2", password="auditor-only-secret")).status_code, 200,
+                            "Only a signatory creates an auditor")
+        aud = self.login("auditor", "auditor-only-secret")
+        self.assertEqual(aud.get("/api/reports/payment-register").status_code, 200)
+        self.assertEqual(aud.get("/api/audit").status_code, 200)
+        self.assertEqual(aud.get("/api/dashboard").status_code, 200)
+        for path, body in (("/api/records/payments", dict(type="Bank payment", person=self.w1, beneficiary=self.b1, date="2026-06-01", amount="1", purpose="x", ref="AUD-1")),
+                           ("/api/scanify/jobs", dict(kind="ulbs")), ("/api/policies", dict(load_reference=True)),
+                           ("/api/wage-comparisons", dict()), ("/api/payment-batches", dict(name="x", claims=[]))):
+            self.assertIn(aud.post(path, json=body).status_code, {400, 401, 403}, path)
+            self.assertIn(self.field.post(path, json=body).status_code, {400, 401, 403}, path)
+        for path in ("/api/dashboard", "/api/registers/payments", "/api/audit", "/api/reports/expense-register"):
+            self.assertNotEqual(self.field.get(path).status_code, 200, path)
+            self.assertNotEqual(self.coord.get(path).status_code, 200, path)
+        claim = self.expense("10")
+        self.assertNotEqual(self.field.post(f"/api/claims/{claim}/action", json=dict(action="Verify", version=self.sig.get(f"/api/claims/{claim}").json()["version"])).status_code, 200)
+        v = self.sig.get(f"/api/claims/{claim}").json()["version"]
+        self.ok(self.acct.post(f"/api/claims/{claim}/action", json=dict(action="Verify", version=v)))
+        v = self.sig.get(f"/api/claims/{claim}").json()["version"]
+        self.assertEqual(self.acct.post(f"/api/claims/{claim}/action", json=dict(action="Approve", version=v, note="x")).status_code, 400, "Accounts cannot authorize")
+
+
+class FoodingWeeks(Base):
+    def roster(self, week="2026-08-03", adjustment="0"):
+        from datetime import date as d, timedelta
+        begin = d.fromisoformat(week)
+        days = [dict(date=(begin + timedelta(days=i)).isoformat(), breakfast=True, lunch=True, dinner=i < 5, reason="") for i in range(7)]
+        body = dict(person=self.w1, ulb="Sample Nagar Panchayat", week_start=week, days=days, rates=dict(breakfast="50", lunch="80", dinner="80"),
+                    note="Rates per coordinator message (fixture)", previous_adjustment=adjustment)
+        if adjustment != "0":
+            body.update(previous_week="2026-07-27", adjustment_reason="Absent on 30 July")
+        return self.ok(self.acct.post("/api/fooding-rosters", json=body))["id"]
+
+    def act(self, client, rid, action, **extra):
+        v = self.acct.get(f"/api/fooding-rosters/{rid}").json()["version"]
+        return client.post(f"/api/fooding-rosters/{rid}/action", json=dict(action=action, version=v, **extra))
+
+    def test_next_week_requires_review_and_approvals_record_no_payment(self):
+        rid = self.roster(adjustment="80")
+        roster = self.acct.get(f"/api/fooding-rosters/{rid}").json()
+        self.assertEqual((roster["gross"], roster["payable"]), ("1310", "1230"))
+        self.ok(self.act(self.acct, rid, "Submit"))
+        self.assertEqual(self.act(self.coord, rid, "Confirm").status_code, 400, "An adjustment needs the coordinator's note")
+        self.ok(self.act(self.coord, rid, "Confirm", note="Absence confirmed"))
+        self.assertNotEqual(self.act(self.acct, rid, "Approve").status_code, 200)
+        with connect() as db:
+            before = db.execute("SELECT count(*) FROM payment").fetchone()[0]
+        self.ok(self.act(self.sig, rid, "Approve", note="Approved"))
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM payment").fetchone()[0], before)
+        nxt = self.ok(self.acct.post(f"/api/fooding-rosters/{rid}/next-week"))["id"]
+        copy = self.acct.get(f"/api/fooding-rosters/{nxt}").json()
+        self.assertEqual((copy["week_start"], copy["status"], copy["adjustment"]), ("2026-08-10", "Draft", "0"))
+        self.assertTrue(copy["payload"]["review_required"])
+        self.assertEqual(self.act(self.acct, nxt, "Submit").status_code, 400, "Copied eligibility must be reviewed")
+        days = copy["payload"]["days"]
+        days[2].update(breakfast=0, lunch=0, dinner=0, reason="Leave")
+        self.ok(self.acct.post(f"/api/fooding-rosters/{nxt}/edit", json=dict(version=copy["version"], days=days, rates=copy["payload"]["rates"],
+                                                                         note="Copied; Wednesday leave")))
+        self.assertEqual(self.acct.get(f"/api/fooding-rosters/{nxt}").json()["gross"], "1100")
+        self.ok(self.act(self.acct, nxt, "Submit", eligibility_reviewed=True, note="Checked leave with coordinator"))
+        self.assertEqual(self.acct.post(f"/api/fooding-rosters/{nxt}/edit", json=dict(version=99, days=days)).status_code, 400)
+        raw = self.acct.get(f"/api/fooding-rosters/{rid}/xlsx")
+        self.assertEqual(raw.status_code, 200)
+
+
+class Migration(Base):
+    def test_upgrade_preserves_existing_records(self):
+        import sqlite3
+        import database
+        from pathlib import Path
+        legacy = tempfile.TemporaryDirectory(prefix="fieldledger-legacy-")
+        path = Path(legacy.name) / "accounts.sqlite3"
+        con = sqlite3.connect(path)
+        con.executescript(database.SCHEMA)
+        con.execute("INSERT INTO person(id,name,role,pcs,ulb) VALUES(1,'Legacy signatory','Signatory',NULL,'')")
+        con.execute("INSERT INTO claim(id,kind,person,pcs,ulb,beneficiary,start,end,title,stage,creator,created) VALUES(1,'Expenses',1,NULL,'Old ULB',NULL,'2025-01-01','2025-01-02','Legacy claim','Approved',1,'2025-01-03')")
+        con.execute("INSERT INTO line(id,claim,date,category,description,qty,unit_rate,basis,gross) VALUES(1,1,'2025-01-01','Travel','Old','1','0','Claimed amount','123.45')")
+        con.execute("INSERT INTO payment(id,type,person,amount,date,ref,purpose) VALUES(1,'Bank payment',1,'123.45','2025-01-05','LEGACY-1','Old')")
+        con.execute("INSERT INTO allocation VALUES(1,1,'123.45')")
+        con.commit()
+        con.close()
+        original = database.DATA
+        try:
+            database.DATA = Path(legacy.name)
+            database.init()
+            database.init()
+            with database.connect() as db:
+                self.assertEqual(db.execute("SELECT title,stage FROM claim").fetchall()[0][:], ("Legacy claim", "Approved"))
+                self.assertEqual(db.execute("SELECT gross FROM line").fetchone()[0], "123.45")
+                self.assertEqual(db.execute("SELECT ref FROM payment").fetchone()[0], "LEGACY-1")
+                self.assertEqual(db.execute("SELECT amount FROM allocation").fetchone()[0], "123.45")
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertTrue({"scanify_snapshot", "wage_comparison", "policy", "document_meta", "fooding_roster"} <= tables)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            database.DATA = original
+            legacy.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

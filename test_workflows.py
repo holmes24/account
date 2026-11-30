@@ -297,6 +297,53 @@ class Workflows(unittest.TestCase):
         self.authorize(cid)
         self.assertEqual(self.get(cid)["balance"],"10.11")
 
+    def test_supervisor_photo_to_final_wages(self):
+        import shutil
+        from PIL import Image, ImageDraw, ImageFont
+        from period_wages import COLUMNS
+        engine = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract") or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        if not Path(engine).is_file():
+            self.skipTest("Local OCR engine unavailable")
+        image = Image.new("RGB", (950, 420), "white")
+        draw = ImageDraw.Draw(image)
+        lines = ["ULB: Fixture Town", "Worker: Demo Worker", "Date H S L D M",
+                 "01/11/2026 102 2 3 4 5"]
+        for index, line in enumerate(lines):
+            draw.text((30, 20 + index * 80), line.replace(" ", "    ") if index >= 2 else line, fill="black", font=ImageFont.load_default(size=40))
+        raw = io.BytesIO()
+        image.save(raw, format="PNG")
+        doc = self.upload("fictional-supervisor.png", raw.getvalue())
+        response = self.api.get("/api/wages/field-source", params={"doc": doc})
+        response.raise_for_status()
+        draft, = response.json()["records"]
+        self.assertTrue(draft["daily"], response.json()["text"])
+        counts = {k: draft["daily"][0][k] for k in "hsldm"}
+        self.assertEqual(counts, dict(h="102", s="2", l="3", d="4", m="5"))
+        book = Workbook()
+        book.active.append(COLUMNS)
+        values = {"Sr. No.":1, "Name":"Demo Worker", "ULB":"Fixture Town", "No. of Persons":1,
+                  "House Count (H/M)":100, "Total Plates (P)":100, "Average per plate (Incl. PG.)":7.5,
+                  "Submission Period":"01/11/26 to 02/11/26"}
+        book.active.append([values.get(c, 0) for c in COLUMNS])
+        output = io.BytesIO()
+        book.save(output)
+        source = self.upload("fictional-scanify.xlsx", output.getvalue())
+        payload = {"field":{"format":"manual", "doc":doc, "identity":draft["identity"], "ulb":draft["ulb"],
+                            "period":"1.11.2026 to 2.11.2026", "persons":"1", "payees":[draft["identity"]],
+                            "counts":counts, "daily":draft["daily"]},
+                   "system":{"format":"accounts-register", "doc":source, "m_mapping":"combined"}}
+        match = self.api.post("/api/compare", json=payload)
+        match.raise_for_status()
+        payload["system"]["row"] = match.json()["suggested_row"]
+        compared = self.api.post("/api/compare", json=payload)
+        compared.raise_for_status()
+        self.assertEqual(compared.json()["calculated_amount"], "750")
+        saved = self.api.post("/api/wage-approval-sheets", json={"comparisons":[compared.json()]})
+        saved.raise_for_status()
+        report = self.api.get(f"/api/wage-approval-sheets/{saved.json()['id']}/xlsx")
+        report.raise_for_status()
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(report.content)))
+
     def test_wage_approval_rechecks_sources_rounds_each_payee_and_exports(self):
         import copy
         from openpyxl import load_workbook

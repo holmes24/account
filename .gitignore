@@ -7,3 +7,9 @@ outputs/
 .env
 .env.*
 !.env.example
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+secrets/

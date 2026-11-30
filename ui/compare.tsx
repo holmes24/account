@@ -13,18 +13,18 @@ export function Compare({s,close,finish}:any){
  const [systemDoc,SD]=useState(''),[mMapping,MM]=useState('combined');
  const [fieldIdentity,FI]=useState(''),[fieldUlb,FU]=useState(''),[fieldPeriod,FP]=useState(''),[fieldPersons,FN]=useState('1'),[fieldReference,FR]=useState(''),[fieldPayees,FPay]=useState('');
  const fieldRequest=useRef(0);
- const selectedRecord=fieldSource?.records?.find((r:any)=>r.key===selectedField);
+ const selectedRecord=!fieldSource?.ocr && fieldSource?.records?.find((r:any)=>r.key===selectedField);
  const documents=(s.documents||[]).filter((d:any)=>!/^Generated wages? approval sheet$/i.test(d.channel||''));
  const sources=documents.map((d:any)=>[d.id,d.name]);
  const books=documents.filter((d:any)=>String(d.id)!==String(fieldDoc)&&/\.xlsx?$/i.test(d.name)).map((d:any)=>[d.id,d.name]);
 
  function invalidateComparison(){C(null);D(null);A('');K(null);E('')}
 
- function applyFieldRecord(r:any){
+ function applyFieldRecord(r:any,isImage=false){
   const count=String(r.persons||'1');
   SF(r.key);FI(r.identity||'');FU(r.ulb||'');FP(r.period||'');FN(count);FR(r.reference||'');
   FPay((r.payees||[]).join(', ')||(Number(count)===1?r.identity||'':''));
-  DD(r.daily?.length?r.daily:[emptyDay()]);
+  DD(r.daily?.length?r.daily:[isImage?{date:"",h:"",s:"",l:"",d:"",m:""}:emptyDay()]);
  }
  async function selectFieldDoc(id:string){
   const request=++fieldRequest.current;
@@ -32,13 +32,14 @@ export function Compare({s,close,finish}:any){
   if(String(id)===String(systemDoc))SD('');
   if(!id)return;
   const doc=documents.find((x:any)=>String(x.id)===String(id));
-  if(!doc||!(/\.(xlsx?|csv)$/i.test(doc.name))){FE('This is a photo or unsupported file. Enter the worker details and counts from the image below.');return}
+  if(!doc||!(/\.(xlsx?|csv|png|jpe?g|webp)$/i.test(doc.name))){FE('This is a photo or unsupported file. Enter the worker details and counts from the image below.');return}
   try{
    const res=await fetch('/api/wages/field-source?doc='+encodeURIComponent(id));
    const body=await res.json();if(request!==fieldRequest.current)return;if(!res.ok)throw Error(typeof body.detail==='string'?body.detail:'This field workbook could not be read.');
    FS(body);
-   if(body.records.length===1)applyFieldRecord(body.records[0]);
-   else if(body.records.length>1)FE('Workbook read. Choose a worker/group below to load their daily counts.');
+   if(body.ocr){DD([{date:"",h:"",s:"",l:"",d:"",m:""}]);if(!body.records.length)FE("OCR could not identify a labeled worker. Check the original photo and enter the worker and dated counts.")}
+   if(body.records.length===1)applyFieldRecord(body.records[0],body.ocr);
+   else if(body.records.length>1)FE('Choose a worker/group below to load their daily counts.');
   }catch(e:any){if(request===fieldRequest.current)FE(e.message||'This field workbook could not be read. Enter counts from the original sheet.')}
  }
  function editDay(index:number,key:string,value:string){invalidateComparison();DD(dailyDays.map((r,i)=>i===index?{...r,[key]:value}:r))}
@@ -73,6 +74,7 @@ export function Compare({s,close,finish}:any){
    const payees=parseNames(fieldPayees);const persons=Number(fieldPersons||payees.length||1);
    if(!payees.length)throw Error('Enter the worker names that should appear on the final sheet.');
    if(!Number.isInteger(persons)||persons!==payees.length)throw Error('The number of worker names must match Number of persons. For one shared team, enter every payee name separated by commas.');
+   if(fieldSource?.ocr && dailyDays.some(row=>!row.date || cats.some(([key])=>!/^\d+$/.test(row[key]))))throw Error("Confirm every date and category from the photo. Enter 0 for a confirmed zero.");
    const counts=Object.fromEntries(cats.map(([k])=>[k,String(dailyDays.reduce((a,r)=>a+Number(r[k]||0),0))]));
    const p={field:{doc:fieldDoc||d.fielddoc,format:selectedRecord?'field-register':'manual',record_key:selectedField,identity:fieldIdentity||d.identity,ulb:fieldUlb||d.ulb,period:fieldPeriod||d.period,days:String(dailyDays.length),persons:String(persons),payees,reference:fieldReference||d.reference,counts,daily:dailyDays},system:{doc:systemDoc||d.systemdoc,format:'accounts-register',m_mapping:mMapping||d.m_mapping||'combined'}};
    const next=await api('compare',p);K(p);D(next);A('');C(null);
@@ -80,19 +82,19 @@ export function Compare({s,close,finish}:any){
   }}>
    <div className="linebox full"><h3>1. Choose both source files</h3><p className="muted">Choose the supervisor’s sheet or photo and the matching Scanify/Accounts workbook. Saved files in Document inbox can be reused.</p>{sources.length===0&&<p className="flag">No saved files yet. Add the field sheet and Scanify workbook to Document inbox once, then select them here.</p>}<div className="fields" style={{marginTop:12}}>
     <Field full name="fielddoc" label="Field worker sheet or photo" options={sources} value={fieldDoc} onChange={e=>selectFieldDoc(e.target.value)}/>
-    {fieldSource?.records?.length>1&&<Field full name="fieldrecord" label="Worker/group found in field workbook" options={fieldSource.records.map((r:any)=>[r.key,`${r.identity} · ${r.ulb||'ULB missing'} · ${r.period||'period missing'}`])} value={selectedField} onChange={e=>{const r=fieldSource.records.find((x:any)=>x.key===e.target.value);if(r){invalidateComparison();applyFieldRecord(r)}}}/>}
+    {fieldSource?.records?.length>1&&<Field full name="fieldrecord" label="Worker/group found in field source" options={fieldSource.records.map((r:any)=>[r.key,`${r.identity} · ${r.ulb||'ULB missing'} · ${r.period||'period missing'}`])} value={selectedField} onChange={e=>{const r=fieldSource.records.find((x:any)=>x.key===e.target.value);if(r){invalidateComparison();applyFieldRecord(r,fieldSource.ocr)}}}/>}
     <Field full name="systemdoc" label="Scanify / Accounts workbook" options={books} value={systemDoc} onChange={e=>{invalidateComparison();SD(e.target.value)}}/>
     <Field full name="m_mapping" label="Accounts categories counted as M" options={[["combined","Street + Slum + CT/PT/U"],["street","Street only"],["slum","Slum only"],["ctptu","CT/PT/U only"]]} value={mMapping} onChange={e=>{invalidateComparison();MM(e.target.value)}}/>
-   </div>{fieldError&&<p className="muted" role="status" style={{marginTop:10}}>{fieldError}</p>}{fieldSource?.warnings?.map((w:string,i:number)=><p className="flag" key={i}>{w}</p>)}
+   </div>{fieldError&&<p className="muted" role="status" style={{marginTop:10}}>{fieldError}</p>}{fieldSource?.ocr&&<div><p>Check the OCR against the original, including every worker and date. Enter any missing rows and counts.</p><a href={'/api/documents/'+fieldDoc+'/original'} target="_blank" rel="noreferrer">Open original photo</a><details><summary>Recognized text</summary><pre style={{whiteSpace:'pre-wrap'}}>{fieldSource.text||'No readable text found.'}</pre></details></div>}{fieldSource?.warnings?.map((w:string,i:number)=><p className="flag" key={i}>{w}</p>)}
    </div>
-   <div className="linebox full"><h3>2. Confirm the worker and field counts</h3><p className="muted">A workbook can fill these details for you. For a photo or handwritten sheet, read the values from the original. Shared work needs every payee’s name.</p><div className="fields" style={{marginTop:12}}>
+   <div className="linebox full"><h3>2. Confirm the worker and field counts</h3><p className="muted">A workbook can fill these details for you. Photo OCR suggests worker names and dated counts when it recognizes the labels. Shared work needs every payee’s name.</p><div className="fields" style={{marginTop:12}}>
     <Field name="identity" label="Worker or team name to match in Scanify" value={fieldIdentity} disabled={!!selectedRecord?.identity} onChange={e=>{invalidateComparison();FI(e.target.value);if(Number(fieldPersons)===1)FPay(e.target.value)}}/>
     <Field name="ulb" label="ULB" value={fieldUlb} disabled={!!selectedRecord?.ulb} onChange={e=>{invalidateComparison();FU(e.target.value)}}/>
     <Field name="period" label="Work period" placeholder="e.g. 13.7.26 to 15.7.26" value={fieldPeriod} disabled={!!selectedRecord?.period} onChange={e=>{invalidateComparison();FP(e.target.value)}}/>
     <Field name="persons" label="Number of persons" type="number" value={fieldPersons} disabled={!!selectedRecord?.persons} onChange={e=>{invalidateComparison();FN(e.target.value)}}/>
     <Field full name="payees" label="Names to include on final sheet (for a team, separate with commas)" value={fieldPayees} onChange={e=>{invalidateComparison();FPay(e.target.value)}} placeholder="e.g. Amit Lavate, Tanvi Pawar"/>
     <Field full name="reference" label="Book number / source note" value={fieldReference} disabled={!!selectedRecord?.reference} onChange={e=>{invalidateComparison();FR(e.target.value)}} required={false}/>
-   </div><h4 style={{margin:'16px 0 8px'}}>Daily plate counts</h4><div className="tablewrap"><table><thead><tr><th>Date</th>{cats.map(([k,label])=><th key={k}>{label}</th>)}<th></th></tr></thead><tbody>{dailyDays.map((day,i)=><tr key={i}><td><Field name={'date'+i} label="" type="date" value={day.date} disabled={!!selectedRecord} onChange={e=>editDay(i,'date',e.target.value)}/></td>{cats.map(([k,label])=><td key={k}><Field name={k+i} label="" type="number" value={day[k]} disabled={!!selectedRecord} onChange={e=>editDay(i,k,e.target.value)}/></td>)}<td><button type="button" className="soft" onClick={()=>{invalidateComparison();DD(dailyDays.filter((_,n)=>n!==i))}} disabled={dailyDays.length===1||!!selectedRecord}>Remove</button></td></tr>)}</tbody></table></div><button type="button" className="soft" style={{marginTop:8}} onClick={()=>{invalidateComparison();DD([...dailyDays,emptyDay()])}} disabled={!!selectedRecord}>Add work day</button><p className="muted" style={{marginTop:10}}>{selectedRecord?'Counts are read from the selected workbook row. Correct the source workbook if a count needs changing.':'Plate counts are whole numbers. Enter photo counts from the original sheet.'}</p></div>
+   </div><h4 style={{margin:'16px 0 8px'}}>Daily plate counts</h4><div className="tablewrap"><table><thead><tr><th>Date</th>{cats.map(([k,label])=><th key={k}>{label}</th>)}<th></th></tr></thead><tbody>{dailyDays.map((day,i)=><tr key={i}><td><Field name={'date'+i} label="" type="date" value={day.date} disabled={!!selectedRecord} onChange={e=>editDay(i,'date',e.target.value)}/></td>{cats.map(([k,label])=><td key={k}><Field name={k+i} label="" type="number" value={day[k]} disabled={!!selectedRecord} onChange={e=>editDay(i,k,e.target.value)}/></td>)}<td><button type="button" className="soft" onClick={()=>{invalidateComparison();DD(dailyDays.filter((_,n)=>n!==i))}} disabled={dailyDays.length===1||!!selectedRecord}>Remove</button></td></tr>)}</tbody></table></div><button type="button" className="soft" style={{marginTop:8}} onClick={()=>{invalidateComparison();DD([...dailyDays,fieldSource?.ocr?{date:'',h:'',s:'',l:'',d:'',m:''}:emptyDay()])}} disabled={!!selectedRecord}>Add work day</button><p className="muted" style={{marginTop:10}}>{selectedRecord?'Counts are read from the selected workbook row. Correct the source workbook if a count needs changing.':'Plate counts are whole numbers. Enter photo counts from the original sheet.'}</p></div>
   </Form>
 
   {candidateData&&!comparison&&<div className="pad"><h3>Choose the matching Scanify row</h3>{candidateData.issues?.map((x:string,i:number)=><p className="flag" key={i}>{x}</p>)}{candidateData.candidates?.length?<div className="fields"><Field full label="Scanify row · name · ULB · period · plates" options={candidateData.candidates.map((r:any)=>[r.row,`${r.name} · ${r.ulb} · ${r.period} · ${Object.values(r.categories).reduce((a:any,b:any)=>Number(a)+Number(b),0)} plates`])} value={accountRow} onChange={e=>A(e.target.value)}/><button type="button" className="primary" disabled={!accountRow} onClick={compareSelected}>Compare selected row</button></div>:<p className="muted">No matching Scanify record was found. Check the worker name, ULB and period, or choose the correct Accounts workbook.</p>}</div>}

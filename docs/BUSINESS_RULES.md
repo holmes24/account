@@ -63,3 +63,28 @@
 - Auto chart provides no rule above 23.50 km; do not extrapolate.
 - SOP mentions accessories absent from the maximum-rate chart and does not state their prices.
 - Expense exception paths (car ₹6/km, bottled-water exceptions, undocumented late fees) require named authority/coordinator confirmation, not automatic pass-through.
+
+## Rules implemented on the `feature/scanify-integration` branch
+
+| Rule | Where | Status |
+|---|---|---|
+| Scanify is read-only; fetching never creates wages, claims or payments. | `scanify.py` | Implemented, mock-tested only. |
+| Snapshots are immutable; a newer fetch supersedes but never deletes; identical content is detected by hash; snapshots used by a submitted comparison are locked. | `scanify.py` | Implemented and tested. |
+| Missing is not zero. Invalid or absent counts are stored empty with an issue and shown as *missing*. | `scanify.validate_*`, `map_counts` | Implemented and tested. |
+| H/S/L/D map to HouseCount/StreetCount/LiquidCount/DumpCount only after Signatory approval. M stays unmapped until a mapping is approved. A Scanify field cannot be used by two categories. | `scanify.decide_mapping` | Implemented and tested. |
+| Downloaded Scanify identity vs actual worker is a dated, confirmed mapping (Self / Works under this ID / Shared team). An unconfirmed mismatch blocks submission. | `scanify.decide_identity`, `wage_comparisons.compute` | Implemented and tested. |
+| Comparison period must match the snapshot period exactly. | `wage_comparisons.compute` | Implemented and tested. |
+| Accepted count per category = lower of field and Accounts; missing or unmapped is blocking. | `wage_comparisons.compute` | Implemented and tested. |
+| Accounts rate is used; the supervisor's implied rate is shown only as a note. | `wage_comparisons.compute` | Implemented and tested. |
+| Shared team: amount split per payee, each rounded half-up to the rupee with Decimal. | `wage_comparisons.compute` | Implemented and tested (₹5,977.50 → ₹5,978). |
+| Unique plates count once per line, not once per payee. | `wage_comparisons.compute` | Implemented and tested. |
+| Submit → coordinator Confirm (if assigned) → Signatory Approve. Return/Reject/Revise need a note. Revising after claims exist is blocked. | `wage_comparisons.action` | Implemented and tested. |
+| Approval does not create claims or payments. Claims are created by a separate explicit step. | `wage_comparisons.create_claims` | Implemented and tested. |
+| Policies are dated. Reference policies from the SOP load as *Pending*; only Signatory-confirmed policies with an effective date are used. Confirming closes the previous policy the day before. | `expense_policies.py` | Implemented and tested. |
+| Petrol ₹2.12/km (lower of bill and entitlement); car ₹6/km only with an authorization reference; auto by band chart, no extrapolation above 23.50 km; native place → water/fooding not eligible; bottle and can not both claimed. | `expense_policies.evaluate` | Implemented and tested. |
+| Policy shortfalls become *Proposed* deductions with a source document; they reduce the balance only after Signatory approval. | `expense_policies.propose_deductions` | Implemented and tested. |
+| Duplicate bills: same normalized bill number and vendor, or same vendor/date/amount, across claims. | `expense_policies.duplicate_bills` | Implemented and tested. |
+| Extracted fields keep confidence, per-field correction history and a human verification; verified records are locked until reopened. | `intake_review.py` | Implemented and tested. |
+| Advance expenses due 7 days after actual issue; overdue listed; no automatic salary deduction. | `registers.advance_register` | Implemented and tested. |
+| Fooding next week is copied from the previous roster, takes rates from a confirmed weekly meal-rate policy where one exists, and must be reviewed (checkbox and note) before submission. | `fooding_rosters.prepare_next_week` | Implemented and tested. |
+| Auditor role: read-only access to registers, reports, dashboard and audit log. Creating one needs a Signatory. | `registers.py`, `accounts.py` | Implemented and tested. |

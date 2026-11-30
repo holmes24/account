@@ -1,0 +1,303 @@
+"""API routes for Scanify integration, wage comparison, policies, registers and audit.
+
+Every route enforces its role checks in the backend module it calls.
+"""
+from fastapi import APIRouter, Depends
+from fastapi.responses import Response
+
+from database import connect, transaction
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _file(raw, name, mime=XLSX):
+    return Response(raw, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def build_router(user):
+    import scanify
+    from accounts import finance, sign
+    r = APIRouter(prefix="/api")
+
+    # ---------------- Integrations ----------------
+    @r.get("/integrations/scanify")
+    def scanify_status(u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            data = scanify.status(db)
+            data["jobs"] = scanify.list_jobs(db, 20)
+            data["tests"] = [dict(x) for x in db.execute("SELECT t.ok,t.http_status,t.message,t.tested,p.name tested_by FROM integration_test t LEFT JOIN person p ON p.id=t.tested_by WHERE provider='scanify' ORDER BY t.id DESC LIMIT 10")]
+            return data
+
+    @r.post("/integrations/scanify/settings")
+    def scanify_settings(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return scanify.save_settings(db, u, p)
+
+    @r.post("/integrations/scanify/token")
+    def scanify_token(p: dict, u=Depends(user)):
+        with transaction() as db:
+            scanify.store_token(db, u, p.get("token", ""))
+        return {"ok": True}
+
+    @r.post("/integrations/scanify/test")
+    def scanify_test(u=Depends(user)):
+        with transaction() as db:
+            return scanify.test_connection(db, u)
+
+    # ---------------- Scanify data ----------------
+    @r.get("/scanify/ulbs")
+    def scanify_ulbs(search: str = "", relevant: str = "", u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.list_ulbs(db, search, relevant)
+
+    @r.post("/scanify/ulbs/{app_id}")
+    def scanify_ulb_update(app_id: str, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"app_id": scanify.update_ulb(db, u, app_id, p)}
+
+    @r.get("/scanify/employees")
+    def scanify_employees(app_id: str, search: str = "", u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.list_employees(db, app_id, search)
+
+    @r.post("/scanify/jobs")
+    def scanify_job(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": scanify.create_job(db, u, p)}
+
+    @r.get("/scanify/jobs")
+    def scanify_jobs(u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.list_jobs(db)
+
+    @r.get("/scanify/jobs/{jid}")
+    def scanify_job_detail(jid: int, u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            from database import one
+            return one(db, "SELECT * FROM scanify_job WHERE id=?", (jid,))
+
+    @r.post("/scanify/jobs/{jid}/retry")
+    def scanify_retry(jid: int, u=Depends(user)):
+        with transaction() as db:
+            return {"id": scanify.retry_job(db, u, jid)}
+
+    @r.get("/scanify/snapshots")
+    def scanify_snapshots(kind: str = "", app_id: str = "", u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.list_snapshots(db, kind, app_id)
+
+    @r.get("/scanify/snapshots/{sid}")
+    def scanify_snapshot(sid: int, u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.snapshot_detail(db, sid)
+
+    @r.get("/scanify/snapshots/{sid}/xlsx")
+    def scanify_snapshot_xlsx(sid: int, u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            raw = scanify.snapshot_xlsx(db, sid)
+        return _file(raw, f"Scanify-snapshot-{sid}.xlsx")
+
+    @r.post("/scanify/import")
+    def scanify_import(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return scanify.import_file(db, u, p)
+
+    @r.get("/scanify/mappings")
+    def scanify_mappings(u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return {"mappings": scanify.mappings(db), "active": scanify.active_mapping(db), "fields": list(scanify.COUNT_FIELDS),
+                    "workbook_m": "Accounts workbook: M = Street + Slum + CT/PT/U (kept separately for workbook comparisons)"}
+
+    @r.post("/scanify/mappings")
+    def scanify_mapping_new(p: dict, u=Depends(user)):
+        with transaction() as db:
+            if p.get("load_defaults"):
+                return {"ids": scanify.load_spec_mappings(db, u)}
+            return {"id": scanify.propose_mapping(db, u, p)}
+
+    @r.post("/scanify/mappings/{mid}")
+    def scanify_mapping_decide(mid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": scanify.decide_mapping(db, u, mid, p)}
+
+    @r.get("/scanify/identities")
+    def scanify_identities(app_id: str = "", qr_emp_id: str = "", u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return scanify.identities(db, app_id, qr_emp_id)
+
+    @r.post("/scanify/identities")
+    def scanify_identity_new(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": scanify.propose_identity(db, u, p)}
+
+    @r.post("/scanify/identities/{iid}")
+    def scanify_identity_decide(iid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": scanify.decide_identity(db, u, iid, p)}
+
+    # ---------------- Wage comparison ----------------
+    import wage_comparisons as wc
+
+    @r.get("/wage-comparisons")
+    def wc_list(status: str = "", ulb: str = "", u=Depends(user)):
+        with connect() as db:
+            return wc.listing(db, u, status, ulb)
+
+    @r.post("/wage-comparisons/preview")
+    def wc_preview(p: dict, u=Depends(user)):
+        with connect() as db:
+            return wc.preview(db, u, p)
+
+    @r.post("/wage-comparisons")
+    def wc_create(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": wc.create(db, u, p)}
+
+    @r.get("/wage-comparisons/{cid}")
+    def wc_get(cid: int, u=Depends(user)):
+        with connect() as db:
+            return wc.get(db, u, cid)
+
+    @r.post("/wage-comparisons/{cid}")
+    def wc_update(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": wc.update(db, u, cid, p)}
+
+    @r.post("/wage-comparisons/{cid}/action")
+    def wc_action(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": wc.action(db, u, cid, p)}
+
+    @r.post("/wage-comparisons/{cid}/claims")
+    def wc_claims(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return wc.create_claims(db, u, cid, p)
+
+    @r.get("/wage-comparisons/{cid}/xlsx")
+    def wc_xlsx(cid: int, u=Depends(user)):
+        with connect() as db:
+            raw, c = wc.xlsx(db, u, cid)
+        return _file(raw, f"Wage-comparison-WC{cid:05d}.xlsx")
+
+    @r.get("/wage-comparisons/{cid}/pdf")
+    def wc_pdf(cid: int, u=Depends(user)):
+        with connect() as db:
+            raw, c = wc.pdf(db, u, cid)
+        return _file(raw, f"Wage-comparison-WC{cid:05d}.pdf", "application/pdf")
+
+    # ---------------- Expense policies ----------------
+    import expense_policies as ep
+
+    @r.get("/policies")
+    def policies(u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            return {"policies": ep.listing(db), "codes": ep.CODES}
+
+    @r.post("/policies")
+    def policy_new(p: dict, u=Depends(user)):
+        with transaction() as db:
+            if p.get("load_reference"):
+                return {"ids": ep.load_reference(db, u)}
+            return {"id": ep.create(db, u, p)}
+
+    @r.post("/policies/{pid}")
+    def policy_decide(pid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": ep.decide(db, u, pid, p)}
+
+    @r.post("/expenses/evaluate")
+    def expense_evaluate(p: dict, u=Depends(user)):
+        with connect() as db:
+            return ep.preview_line(db, u, p)
+
+    @r.get("/claims/{cid}/policy-check")
+    def claim_policy_check(cid: int, u=Depends(user)):
+        with connect() as db:
+            return ep.claim_check(db, u, cid)
+
+    @r.post("/claims/{cid}/policy-deductions")
+    def claim_policy_deductions(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"ids": ep.propose_deductions(db, u, cid, p)}
+
+    # ---------------- Document intake review ----------------
+    import intake_review as ir
+
+    @r.get("/documents/{did}/review")
+    def document_review(did: int, u=Depends(user)):
+        with connect() as db:
+            return ir.review(db, u, did)
+
+    @r.post("/documents/{did}/review")
+    def document_review_save(did: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": ir.save(db, u, did, p)}
+
+    # ---------------- Registers, dashboard, audit and reports ----------------
+    import registers as rg
+
+    @r.get("/dashboard")
+    def dashboard(start: str = "", end: str = "", ulb: str = "", u=Depends(user)):
+        with connect() as db:
+            return rg.dashboard(db, u, start, end, ulb)
+
+    @r.get("/registers/advances")
+    def advances(start: str = "", end: str = "", ulb: str = "", person: str = "", u=Depends(user)):
+        with connect() as db:
+            return rg.advance_register(db, u, start, end, ulb, person)
+
+    @r.get("/registers/payments")
+    def payments(start: str = "", end: str = "", ulb: str = "", person: str = "", u=Depends(user)):
+        with connect() as db:
+            return rg.payment_register(db, u, start, end, ulb, person)
+
+    @r.get("/registers/payables")
+    def payables(ulb: str = "", person: str = "", u=Depends(user)):
+        with connect() as db:
+            return rg.payables(db, u, ulb, person)
+
+    @r.get("/audit")
+    def audit_log(entity: str = "", actor: str = "", start: str = "", end: str = "", search: str = "", u=Depends(user)):
+        with connect() as db:
+            return rg.audit_log(db, u, entity, actor, start, end, search)
+
+    @r.get("/reports")
+    def report_list(u=Depends(user)):
+        rg.reader(u)
+        return rg.REPORTS
+
+    @r.get("/reports/{name}")
+    def report(name: str, format: str = "json", ulb: str = "", person: str = "", pcs: str = "", start: str = "", end: str = "", status: str = "", u=Depends(user)):
+        filters = dict(ulb=ulb, person=person, pcs=pcs, start=start, end=end, status=status)
+        with connect() as db:
+            title, headers, data = rg.report(db, u, name, filters)
+        if format == "json":
+            return {"title": title, "headers": headers, "rows": data}
+        raw, mime, ext = rg.export(title, headers, data, "pdf" if format == "pdf" else "xlsx", filters)
+        return _file(raw, f"FieldLedger-{name}.{ext}", mime)
+
+    # ---------------- Fooding additions ----------------
+    import fooding_rosters as fr
+
+    @r.post("/fooding-rosters/{rid}/edit")
+    def fooding_edit(rid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": fr.edit_roster(db, u, rid, p)}
+
+    @r.post("/fooding-rosters/{rid}/next-week")
+    def fooding_next(rid: int, u=Depends(user)):
+        with transaction() as db:
+            return {"id": fr.prepare_next_week(db, u, rid)}
+
+    return r

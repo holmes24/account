@@ -24,7 +24,7 @@ def person_create(db,u,p):
     require(name and role in ROLES,"Enter a name and a valid role.")
     if role in FIELD_ROLES: require(pcs and one(db,"SELECT role FROM person WHERE id=?",(pcs,))["role"]=="PCS","Choose the responsible PCS.")
     else: pcs=None
-    if role in FINANCE: sign(u)
+    if role in FINANCE or role=="Auditor": sign(u)
     ident=insert(db,"person",name=name,role=role,pcs=pcs,ulb=clean(p.get("ulb")),state=clean(p.get("state")),city=clean(p.get("city")))
     if p.get("login"):
         insert(db,"account",person=ident,login=clean(p["login"],80),password=password_hash(p.get("password","")))

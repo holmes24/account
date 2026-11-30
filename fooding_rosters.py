@@ -56,7 +56,7 @@ def get_roster(db, u, ident):
     require(_visible(u, roster), "This fooding roster belongs to another team.")
     return _hydrate(db, roster)
 
-def create_roster(db, u, p):
+def _build(db, u, p, exclude=None):
     finance(u)
     worker = one(db, "SELECT * FROM person WHERE id=?", (p.get("person"),))
     ulb = clean(p.get("ulb"), 120)
@@ -98,17 +98,64 @@ def create_roster(db, u, p):
         allow_doc(db, u, source)
     note = clean(p.get("note"), 1000)
     require(source or note, "Add the approved fooding rate source or an Accounts note.")
-    existing = db.execute("SELECT 1 FROM fooding_roster WHERE person=? AND week_start=? AND status!='Rejected'", (worker["id"], start)).fetchone()
+    existing = db.execute("SELECT 1 FROM fooding_roster WHERE person=? AND week_start=? AND status!='Rejected' AND id IS NOT ?", (worker["id"], start, exclude)).fetchone()
     require(not existing, "A roster already exists for this worker and week.")
     payload = dict(rates=normalized_rates, days=normalized_days, previous_week=previous_week,
                    adjustment_reason=reason, account_note=note)
-    ident = insert(db, "fooding_roster", person=worker["id"], pcs=worker["pcs"], ulb=ulb,
-                   week_start=start, week_end=end, status="Draft", gross=fmt(gross),
-                   adjustment=fmt(adjustment), payable=fmt(gross-adjustment),
-                   payload=json.dumps(payload), source=source, creator=u["id"], created=now())
+    for key in ("prepared_from", "review_required", "changed_days", "rate_policy", "rate_change"):
+        if p.get(key) not in (None, "", []):
+            payload[key] = p[key]
+    return dict(person=worker["id"], pcs=worker["pcs"], ulb=ulb, week_start=start, week_end=end, gross=fmt(gross),
+                adjustment=fmt(adjustment), payable=fmt(gross-adjustment), payload=json.dumps(payload), source=source)
+
+
+def create_roster(db, u, p):
+    fields = _build(db, u, p)
+    ulb, start, gross = fields["ulb"], fields["week_start"], Decimal(fields["gross"])
+    ident = insert(db, "fooding_roster", status="Draft", creator=u["id"], created=now(), **fields)
     from database import audit
     audit(db, u["id"], "Prepared weekly fooding roster", "fooding_roster", ident, f"{ulb} · {start} · {fmt(gross)}")
     return ident
+
+def edit_roster(db, u, ident, p):
+    """Change a draft roster. Submitted and approved rosters are not edited."""
+    r = one(db, "SELECT * FROM fooding_roster WHERE id=?", (ident,))
+    require(r["status"] == "Draft", "Only a draft roster can be edited. Hold and resume it to return it to draft.")
+    require(int(p.get("version", 0)) == r["version"], "This roster changed. Refresh and review it again.")
+    old = json.loads(r["payload"] or "{}")
+    for key in ("prepared_from", "review_required", "changed_days", "rate_policy", "rate_change"):
+        if key in old and key not in p:
+            p[key] = old[key]
+    fields = _build(db, u, {**p, "person": r["person"], "ulb": r["ulb"], "week_start": r["week_start"]}, exclude=ident)
+    db.execute("UPDATE fooding_roster SET " + ",".join(f"{k}=?" for k in fields) + ",version=version+1 WHERE id=?", (*fields.values(), ident))
+    from database import audit
+    audit(db, u["id"], "Edited weekly fooding roster", "fooding_roster", ident, f"{r['gross']} -> {fields['gross']}")
+    return ident
+
+
+def prepare_next_week(db, u, ident):
+    """Copy a roster into the following Monday-Sunday week. Accounts must review eligibility before submitting."""
+    from expense_policies import active
+    finance(u)
+    r = one(db, "SELECT * FROM fooding_roster WHERE id=?", (ident,))
+    payload = json.loads(r["payload"])
+    begin = date.fromisoformat(r["week_start"]) + timedelta(days=7)
+    worker = one(db, "SELECT * FROM person WHERE id=?", (r["person"],))
+    days = []
+    for i, d in enumerate(payload["days"]):
+        days.append({"date": (begin + timedelta(days=i)).isoformat(), "reason": "", **{m: d.get(m, 0) for m in MEALS}})
+    rates, policy, note = payload["rates"], None, payload.get("account_note") or ""
+    pol = active(db, "weekly_meal_rates", begin.isoformat())
+    if pol:
+        rates = {m: pol["params"][m] for m in MEALS}
+        policy = pol["id"]
+        note = f"Rates from confirmed policy {pol['id']}: {pol['source_note']}"
+    changed = [m for m in MEALS if Decimal(rates[m]) != Decimal(payload["rates"][m])]
+    return create_roster(db, u, dict(person=r["person"], ulb=worker["ulb"], week_start=begin.isoformat(), days=days, rates=rates,
+                                     source=r["source"], note=note or "Copied from previous week", prepared_from=ident, review_required=True,
+                                     changed_days=[], rate_policy=policy, previous_adjustment="0",
+                                     **({"rate_change": changed} if changed else {})))
+
 
 def roster_action(db, u, ident, p):
     r = one(db, "SELECT * FROM fooding_roster WHERE id=?", (ident,))
@@ -132,6 +179,9 @@ def roster_action(db, u, ident, p):
         require(r["status"] in allowed, "This roster is not at the right step for that action.")
     if action in {"Submit", "Hold", "Resume", "Reject"}:
         finance(u)
+    if action == "Submit" and json.loads(r["payload"] or "{}").get("review_required"):
+        require(p.get("eligibility_reviewed") is True and note,
+                "This roster was copied from the previous week. Confirm that you reviewed leave, additions, exits and meal changes, and note what changed.")
     if action == "Confirm":
         require(u["role"] == "PCS" and u["id"] == r["pcs"], "Only the assigned Project Coordinator can confirm this roster.")
         if Decimal(r["adjustment"]) > 0:

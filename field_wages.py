@@ -112,3 +112,44 @@ def read_field_sheet(raw, extension):
         record.update(counts=totals, reference=", ".join(record["references"]), key=str(index))
         result.append(record)
     return {"records": result, "warnings": warnings}
+
+def image_wage_drafts(text):
+    """Suggest editable rows only where the image labels identify their meaning."""
+    records = []
+    ulb = ""
+    worker = None
+    columns = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip().strip("|").strip()
+        label = re.fullmatch(r"(ULB|Worker|Team|Employee|Team name|Worker name)\s*[:=]\s*(.+)", line, re.I)
+        if label:
+            if label[1].lower() == "ulb":
+                ulb = label[2].strip()
+                if worker:
+                    worker["ulb"] = ulb
+            else:
+                worker = {"key": str(len(records)+1), "identity": label[2].strip(), "ulb": ulb, "daily": []}
+                records.append(worker)
+                columns = []
+            continue
+        if worker is None:
+            continue
+        tokens = re.split(r"[\s|]+", line)
+        if tokens[0].lower() == "date":
+            columns = list("".join(tokens[1:]).lower())
+            if sorted(columns) != sorted("hsldm"):
+                columns = []
+            continue
+        day = parse_date(tokens[0])
+        if not day:
+            continue
+        values = {}
+        if columns and len(tokens) == 6:
+            values = {key: token if token.isdecimal() else "" for key, token in zip(columns, tokens[1:])}
+        else:
+            pairs = re.findall(r"\b([HSLDM])\s*[:=]\s*(\d+)\b(?![.,]\d)", line, re.I)
+            if len({k.lower() for k,v in pairs}) == len(pairs):
+                values = {k.lower(): v for k,v in pairs}
+        if values:
+            worker["daily"].append({"date": day, **{k: values.get(k, "") for k in "hsldm"}})
+    return {"ocr": True, "text": text, "records": records}

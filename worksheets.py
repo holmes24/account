@@ -26,7 +26,8 @@ DETAIL_FIELDS = {"unit", "bill_number", "bill_date", "vendor", "payment_method",
                 "meal", "days", "approved_share", "vehicle", "unit_count_source", "department",
                 "last_advance_date", "last_advance_amount", "last_expense_submitted_date",
                 "last_expense_amount", "requested_period", "advance_purpose", "prior_advance_status",
-                "prior_expense_status"}
+                "prior_expense_status", "native_place", "exception_ref", "authorization_ref", "separate_auto",
+                "payment_reference"}
 FREQUENCIES = {"Regular wages": {"Daily","Weekly","Monthly","Work period"},
                "FE wages": {"Weekly","Monthly"}, "Scanning": {"Daily","Weekly","Monthly"}}
 
