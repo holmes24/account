@@ -105,6 +105,13 @@ def build_router(user):
             raw = scanify.snapshot_xlsx(db, sid)
         return _file(raw, f"Scanify-snapshot-{sid}.xlsx")
 
+    @r.post("/scanify/snapshots/{sid}/xlsx")
+    def scanify_staff_xlsx(sid: int, staff: dict[str, str], u=Depends(user)):
+        finance(u)
+        with connect() as db:
+            raw = scanify.snapshot_xlsx(db, sid, staff)
+        return _file(raw, f"Scanify-snapshot-{sid}.xlsx")
+
     @r.post("/scanify/import")
     def scanify_import(p: dict, u=Depends(user)):
         with transaction() as db:
@@ -116,18 +123,6 @@ def build_router(user):
         with connect() as db:
             return {"mappings": scanify.mappings(db), "active": scanify.active_mapping(db), "fields": list(scanify.COUNT_FIELDS),
                     "workbook_m": "Accounts workbook: M = Street + Slum + CT/PT/U (kept separately for workbook comparisons)"}
-
-    @r.post("/scanify/mappings")
-    def scanify_mapping_new(p: dict, u=Depends(user)):
-        with transaction() as db:
-            if p.get("load_defaults"):
-                return {"ids": scanify.load_spec_mappings(db, u)}
-            return {"id": scanify.propose_mapping(db, u, p)}
-
-    @r.post("/scanify/mappings/{mid}")
-    def scanify_mapping_decide(mid: int, p: dict, u=Depends(user)):
-        with transaction() as db:
-            return {"id": scanify.decide_mapping(db, u, mid, p)}
 
     @r.get("/scanify/identities")
     def scanify_identities(app_id: str = "", qr_emp_id: str = "", u=Depends(user)):

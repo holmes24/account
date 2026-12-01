@@ -62,13 +62,13 @@ export function Compare({s,close,finish}:any){
   try{
    const result=await api('wage-approval-sheets',{comparisons});
    const res=await fetch('/api/wage-approval-sheets/'+result.id+'/xlsx');
-   if(!res.ok)throw Error('The sheet was saved, but the Excel download failed. Find it in Wages → Approval sheets.');
+   if(!res.ok)throw Error('The sheet was saved, but the Excel download failed. Find it in Reports → Workbook approvals.');
    const blob=await res.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='Wages-approval.xlsx';a.click();URL.revokeObjectURL(url);
    await finish();
   }catch(x:any){E(x.message||'Could not save the approval sheet.');B(false)}
  }
 
- return <Modal title="Compare wage sheets" sub="Choose the field sheet and matching Scanify/Accounts workbook. This saves an approval Excel in Wages → Approval sheets. It does not create a wage claim or record a payment." wide onClose={close}>
+ return <Modal title="Compare wage sheets" sub="Choose the field sheet and matching Scanify/Accounts workbook. This saves an approval Excel in Reports → Workbook approvals. It does not create a wage claim or record a payment." wide onClose={close}>
   <div className="workflowNotice"><b>What this does</b><span>Reads both sources · compares H/S/L/D/M · uses the lower count in each category · calculates at the Accounts rate · saves the final approval sheet.</span></div>
   <Form label="Compare sources" cancel={close} onSave={async d=>{
    const payees=parseNames(fieldPayees);const persons=Number(fieldPersons||payees.length||1);

@@ -21,8 +21,8 @@ function UlbPicker({value,onChange,relevantFirst=true}:any){
 
 export function ScanifyData({s,useForComparison}:any){
  const [tab,T]=useState('Fetch');
- return <><div className="tabs">{['Fetch','Snapshots','Employees & identities','Category mapping'].map(x=><button key={x} className={tab===x?'active':''} onClick={()=>T(x)}>{x}</button>)}</div>
- {tab==='Fetch'&&<Fetch s={s} useForComparison={useForComparison}/>}{tab==='Snapshots'&&<Snapshots useForComparison={useForComparison}/>}{tab==='Employees & identities'&&<Identities s={s}/>}{tab==='Category mapping'&&<Mapping/>}</>
+ return <><div className="tabs">{['Fetch','Snapshots','Employees & identities'].map(x=><button key={x} className={tab===x?'active':''} onClick={()=>T(x)}>{x}</button>)}</div>
+ {tab==='Fetch'&&<Fetch s={s} useForComparison={useForComparison}/>}{tab==='Snapshots'&&<Snapshots useForComparison={useForComparison}/>}{tab==='Employees & identities'&&<Identities s={s}/>}</>
 }
 
 function Fetch({s,useForComparison}:any){
@@ -71,9 +71,9 @@ export function SnapshotView({id,useForComparison}:any){
  if(err)return <ErrorText e={err}/>;if(!snap)return <p className="muted">Loading snapshot…</p>;
  const records=(snap.records||[]).filter(r=>!only||(only==='issues'?(r.issues?.length):only==='unmapped'?String(r.mapping_status).startsWith('Unmapped'):true));
  return <Section title={`Snapshot #${snap.id} · ${kinds[snap.kind]}`} sub={`${snap.ulb_name||snap.app_id||''} · ${ddmmyyyy(snap.from_date)} to ${ddmmyyyy(snap.to_date)} · ${snap.source} · fetched ${stamp(snap.fetched)}`}
-  actions={<><Pill v={snap.status}/><a className="soft small" href={`/api/scanify/snapshots/${snap.id}/xlsx`}><Download size={14}/>Export to Excel</a>{snap.kind==='property_counts'&&useForComparison&&<button className="primary small" onClick={()=>useForComparison(snap)}>Use selected snapshot for wage comparison <ArrowRight size={14}/></button>}</>}>
+  actions={<><Pill v={snap.status}/><a className="soft small" href={`/api/scanify/snapshots/${snap.id}/xlsx`}><Download size={14}/>Export to Excel</a>{['property_counts','fe_work'].includes(snap.kind)&&useForComparison&&<button className="primary small" onClick={()=>useForComparison(snap)}>Use selected snapshot for wage comparison <ArrowRight size={14}/></button>}</>}>
   {snap.overlaps?.length>0&&<Note kind="warn">Other current snapshots overlap this period (#{snap.overlaps.map(o=>o.id).join(', #')}). Their counts may already be aggregated; they are not added together.</Note>}
-  {snap.kind==='property_counts'&&<><div className="row gap"><select value={only} onChange={e=>O(e.target.value)} aria-label="Show"><option value="">All records</option><option value="issues">Records with issues</option><option value="unmapped">Unmapped categories</option></select><span className="muted small">Mapping in force: {Object.entries(snap.mapping||{}).map(([k,v]:any)=>`${k}=${v?v.join('+'):'unmapped'}`).join(' · ')}</span></div>
+  {snap.kind==='property_counts'&&<><div className="row gap"><select value={only} onChange={e=>O(e.target.value)} aria-label="Show"><option value="">All records</option><option value="issues">Records with issues</option><option value="unmapped">Unmapped categories</option></select><span className="muted small">House, street and liquid totals include their respective master plates.</span></div>
   <DataTable rows={records} cols={[{key:'qr_emp_id',label:'Employee ID',num:true},{key:'emp_name',label:'Employee Name',render:r=><>{r.emp_name}{r.identities?.length?<small className="block">works: {r.identities.map(i=>i.actual_name).join(', ')}</small>:null}</>},
    ...[['house','House Count'],['street','Street Count'],['liquid','Liquid Count'],['dump','Dump Count'],['point','Point Count'],['master_plate','Master Plate Count'],['street_master_plate','Street Master Plate Count'],['liquid_master_plate','Liquid Master Plate Count']].map(([k,l])=>({key:k,label:l,num:true,render:(r:any)=>r[k]===null?<span className="missing">missing</span>:r[k]})),
    {key:'mapping_status',label:'Mapping Status',render:r=><><Pill v={r.mapping_status}/>{r.issues?.length?<small className="block warn">{r.issues.join('; ')}</small>:null}</>}]}/></>}
@@ -103,23 +103,6 @@ function Identities({s}:any){
   <DataTable rows={ids||[]} cols={[{key:'qr_emp_id',label:'Scanify ID',num:true},{key:'scanify_name',label:'Scanify name'},{key:'relation',label:'Relation'},{key:'actual_name',label:'Actual staff'},{key:'effective_from',label:'From',date:true},{key:'effective_to',label:'To',date:true},{key:'status',label:'Status',render:r=><Pill v={r.status}/>},{key:'note',label:'Source'},{key:'confirmed_name',label:'Confirmed by'},
    {key:'act',label:'',render:r=>r.status==='Proposed'?<span className="row gap"><Busy cls="soft small" label="Confirm" run={async()=>{const note=prompt('Confirmation reference (call, message or document):');if(note){await api('scanify/identities/'+r.id,{decision:'Confirm',note});loadI()}}}/><Busy cls="soft small" label="Reject" run={async()=>{const note=prompt('Reason for rejecting:');if(note){await api('scanify/identities/'+r.id,{decision:'Reject',note});loadI()}}}/></span>:null}]}/>
  </Section>}<ErrorText e={err}/></div>
-}
-
-function Mapping(){
- const [data,,load]=useLoad<any>('scanify/mappings');const [cat,C]=useState('M'),[fields,Fs]=useState<string[]>([]),[note,N]=useState('');
- if(!data)return <p className="muted">Loading…</p>;
- return <div className="wb-grid"><Section title="API category mapping" sub="Maps Scanify count fields to the Accounts H/S/L/D/M categories. A Signatory approves each mapping. A field can be counted in only one category.">
-  <div className="mapgrid">{['H','S','L','D','M'].map(c=><div key={c} className="mapcell"><b>{c}</b>{data.active[c]?<span>{data.active[c].join(' + ')}</span>:<Pill v="Unmapped"/>}</div>)}</div>
-  <Note>{data.workbook_m}. The API's master plate fields have not been confirmed as equivalent to M, so M stays unmapped until Accounts decides. Comparisons using an unmapped category are blocked.</Note>
-  <Busy cls="soft" label="Propose default H/S/L/D mapping" run={async()=>{await api('scanify/mappings',{load_defaults:true});load()}}/>
-  <h3 className="mt">Propose a mapping</h3>
-  <div className="fields four"><L label="Category"><select value={cat} onChange={e=>C(e.target.value)}>{['H','S','L','D','M'].map(x=><option key={x}>{x}</option>)}</select></L>
-  <L label="Scanify fields (sum)" wide><div className="checks">{data.fields.map(f=><label key={f}><input type="checkbox" checked={fields.includes(f)} onChange={e=>Fs(e.target.checked?[...fields,f]:fields.filter(x=>x!==f))}/>{f}</label>)}</div></L>
-  <L label="Reason / source" wide><input value={note} onChange={e=>N(e.target.value)}/></L></div>
-  <Busy label="Propose" run={async()=>{await api('scanify/mappings',{category:cat,fields,note});Fs([]);N('');load()}}/>
- </Section>
- <Section title="Mapping history"><DataTable rows={data.mappings} cols={[{key:'category',label:'Category'},{key:'fields',label:'Fields',render:r=>JSON.parse(r.fields).join(' + ')},{key:'status',label:'Status',render:r=><>{r.retired?<Pill v="Retired"/>:<Pill v={r.status}/>}</>},{key:'note',label:'Reason'},{key:'proposed_name',label:'Proposed by'},{key:'approved_name',label:'Decided by'},
-  {key:'act',label:'',render:r=>r.status==='Proposed'?<span className="row gap"><Busy cls="soft small" label="Approve" run={async()=>{await api('scanify/mappings/'+r.id,{decision:'Approve',note:'Approved in Scanify Data'});load()}}/><Busy cls="soft small" label="Reject" run={async()=>{const note=prompt('Reason');if(note){await api('scanify/mappings/'+r.id,{decision:'Reject',note});load()}}}/></span>:null}]}/></Section></div>
 }
 
 export function Integrations({user}:any){

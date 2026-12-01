@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS wage_comparison_payee(
 
 CATS = ("h", "s", "l", "d", "m")
 ROLES = {"Worker", "Team", "Contractor", "Photographer", "Local supervisor", "FE", "Scanning", "Other"}
-BASES = {"Per plate", "Per day", "Fixed amount"}
+BASES = {"Per FE unit", "Per plate", "Per day", "Fixed amount"}
 WAGE_TYPES = {"Regular wages", "FE wages", "Scanning"}
 OPEN = {"Draft"}
 
@@ -93,9 +93,18 @@ def compute(db, p):
     app_id = clean(p.get("app_id"), 20) or None
     snapshot = p.get("snapshot") or None
     snap = records = mapping = None
+    fe = None
     if snapshot:
         require(app_id, "Select the Scanify ULB for the snapshot.")
-        snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
+        meta = one(db, "SELECT * FROM scanify_snapshot WHERE id=?", (snapshot,))
+        if meta["kind"] == "fe_work":
+            require(wage_type == "FE wages" and meta["app_id"] == app_id and meta["from_date"] == start and meta["to_date"] == end, "FE snapshot must match the wage type, ULB and period.")
+            require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use the Scanify FE snapshot only.")
+            snap = meta
+            summary = scanify.snapshot_detail(db, snapshot)["summary"]
+            fe = {json.dumps([r["emp_code"], r["emp_type"]], ensure_ascii=False, separators=(",",":")):r for r in summary}
+        else:
+            snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
         source = "Scanify snapshot"
     else:
         require(p.get("accounts_doc"), "Select a Scanify snapshot, or attach the Accounts workbook used for manual Accounts counts.")
@@ -127,7 +136,20 @@ def compute(db, p):
         acct, status = {}, {}
         scanify_name = ""
         identity = []
-        if snap:
+        if fe is not None:
+            code = item.get("book_ref")
+            require(code in fe and code not in seen_ids, "Choose each matched FE employee once.")
+            seen_ids.add(code)
+            evidence = fe[code]
+            require(basis in {"Per day","Per FE unit"}, "Select the FE pay basis.")
+            if evidence["issues"]:
+                issues.append("Review flagged FE records in Scanify before submission.")
+            scanify_name = evidence["emp_name"]
+            fe_payees = item.get("payees") or []
+            require(len(fe_payees) == 1 and norm(fe_payees[0].get("name")) == norm(scanify_name), "The FE wage row must use the employee from Scanify.")
+            acct = dict.fromkeys(CATS)
+            status = dict.fromkeys(CATS,"FE work")
+        elif snap:
             require(qr is not None, f"Row {pos}: select the Scanify employee ID for {label}.")
             require(qr not in seen_ids, f"Row {pos}: Scanify ID {qr} is already used on another row. A team's counts are entered once.")
             found = records.get(qr) or []
@@ -144,6 +166,8 @@ def compute(db, p):
                 for c in CATS:
                     acct[c] = mapped[c.upper()]["value"]
                     status[c] = mapped[c.upper()]["status"]
+            if field["m"]:
+                issues.append("Assign supervisor master plates to house, street or liquid before comparing. Enter zero in the separate M column once allocated.")
             identity = scanify.identity_on(db, app_id, qr, end)
             actual = clean(item.get("actual_staff"), 200)
             if scanify_name and actual and norm(actual) != norm(scanify_name):
@@ -178,11 +202,13 @@ def compute(db, p):
         names = [norm(x.get("name")) for x in payees_in if isinstance(x, dict)]
         require(len(names) == len(payees_in) and all(names) and len(set(names)) == len(names), f"Row {pos}: enter each payee name once.")
         days = None
-        if basis == "Per day":
+        if fe is not None:
+            days = Decimal(str(evidence["days"] if basis == "Per day" else evidence["total"]))
+            explanation = [f"{evidence['emp_code']}: {evidence['days']} Scanify work dates; reported Total {evidence['total']}."]
+        elif basis == "Per day":
             days = amount(item.get("days") or "0")
             require(days > 0, f"Row {pos}: enter the approved number of days.")
         rate_source = clean(item.get("rate_source"), 300)
-        require(rate_source, f"Row {pos}: name the approved Accounts rate source (rate card, approval or agreement).")
         field_rate = fmt(amount(item["field_rate"])) if item.get("field_rate") not in (None, "") else None
         payees = []
         line_total = Decimal(0)
@@ -192,10 +218,11 @@ def compute(db, p):
                 units = Decimal(accepted_total) if accepted_total is not None else Decimal(0)
                 unrounded = units * rate
                 explanation.append(f"{clean(payee.get('name'))}: {units} plates x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
-            elif basis == "Per day":
+            elif basis in {"Per day","Per FE unit"}:
+                require(days is not None, "FE units require an FE snapshot.")
                 units = days
                 unrounded = units * rate
-                explanation.append(f"{clean(payee.get('name'))}: {fmt(units)} days x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
+                explanation.append(f"{clean(payee.get('name'))}: {fmt(units)} ({basis}) x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
             else:
                 units = Decimal(1)
                 unrounded = rate
@@ -273,6 +300,9 @@ def preview(db, u, p):
 
 def create(db, u, p):
     finance(u)
+    require(p.get("wage_type") != "Scanning", "Use Regular wages for scanning work.")
+    if p.get("wage_type") == "FE wages":
+        require(p.get("snapshot") and one(db, "SELECT kind FROM scanify_snapshot WHERE id=?", (p["snapshot"],))["kind"] == "fe_work", "Choose a Scanify FE work snapshot.")
     pcs = _docs(db, u, p)
     result = compute(db, p)
     stamp = now()
@@ -332,7 +362,7 @@ def _verify_unchanged(db, c):
     """Re-run the calculation from stored inputs. Stored totals must still match."""
     stored = get(db, {"role": "Signatory"}, c["id"])
     payload = dict(ulb=c["ulb"], app_id=c["app_id"], period_from=c["period_from"], period_to=c["period_to"], wage_type=c["wage_type"],
-                   snapshot=c["snapshot"], accounts_doc=c["accounts_doc"],
+                   snapshot=c["snapshot"], accounts_doc=c["accounts_doc"], field_doc=c["field_doc"],
                    lines=[dict(label=l["label"], role=l["role"], basis=l["basis"], qr_emp_id=l["qr_emp_id"], actual_staff=l["actual_staff"],
                                book_ref=l["book_ref"], field={x: l[f"field_{x}"] for x in CATS}, accounts={x: l[f"acct_{x}"] for x in CATS},
                                days=l["days"], field_rate=l["field_rate"], field_amount=l["field_amount"], rate_source=l["rate_source"],
@@ -447,19 +477,13 @@ def create_claims(db, u, cid, p):
 # Exports
 # ---------------------------------------------------------------------------
 
-HEADERS = ["Worker / Team", "Scanify ID", "Actual Working Staff", "H Field", "H Accounts", "H Accepted", "S Field", "S Accounts", "S Accepted",
-           "L Field", "L Accounts", "L Accepted", "D Field", "D Accounts", "D Accepted", "M Field", "M Accounts", "M Accepted",
-           "Total Accepted Plates", "Approved Rate", "Proposed Wage", "Difference", "Remarks"]
+HEADERS = ["Worker / Team", *[f"{c.upper()} Accepted" for c in CATS], "Total Accepted Plates", "Rate", "Wages", "Remarks"]
 
 
 def _line_row(line):
-    values = [line["label"], line["qr_emp_id"] or "", line["actual_staff"] or line["scanify_name"]]
-    for x in CATS:
-        values += [line[f"field_{x}"], line[f"acct_{x}"] if line[f"acct_{x}"] is not None else line["acct_status"].get(x, ""), line[f"accepted_{x}"]]
     rates = sorted({p["rate"] for p in line["payees"]})
-    values += [line["accepted_total"], " / ".join(rates) + (f" x {len(line['payees'])}" if len(line["payees"]) > 1 else ""),
-               line["proposed"], line["difference"] or "", line["remarks"]]
-    return values
+    return [line["label"], *[line[f"accepted_{c}"] for c in CATS], line["accepted_total"],
+            " / ".join(rates), line["proposed"], line["remarks"]]
 
 
 def _status_line(c):
@@ -484,21 +508,24 @@ def xlsx(db, u, cid):
     sheet.append([])
     sheet.append(HEADERS)
     head = sheet.max_row
-    red = PatternFill("solid", fgColor="FDE2E1")
+    sources = book.create_sheet("Source counts")
+    sources.append(["Worker / Team", "Scanify ID", "Actual working staff", "Source", *[c.upper() for c in CATS]])
     for line in c["lines"]:
         sheet.append([safe(v) for v in _line_row(line)])
-        for x in line["mismatch"]:
-            col = 4 + CATS.index(x) * 3
-            sheet.cell(sheet.max_row, col).fill = red
-            sheet.cell(sheet.max_row, col + 1).fill = red
-    sheet.append(["Total", "", "", *[""] * 15, c["unique_plates"], "", c["total"]])
+        for label, prefix in [("Supervisor", "field"), ("Scanify" if c["snapshot"] else "Accounts", "acct")]:
+            sources.append([safe(line["label"]), line["qr_emp_id"], safe(line["actual_staff"]), label,
+                            *[line[f"{prefix}_{key}"] for key in CATS]])
+    sheet.append(["Total", *[None]*len(CATS), c["unique_plates"], None, c["total"]])
+    from openpyxl.utils import get_column_letter
+    for index, width in enumerate([40,14,14,14,14,14,22,16,18,30], 1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
     for cell in sheet[head]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="1F3A5F")
         cell.alignment = Alignment(wrap_text=True, vertical="center")
     sheet.freeze_panes = sheet.cell(head + 1, 2)
     payees = book.create_sheet("Payees")
-    payees.append(["Worker / Team", "Payee", "Basis", "Units", "Accounts rate", "Unrounded", "Amount (half-up per payee)", "Rate source", "Claim"])
+    payees.append(["Worker / Team", "Payee", "Basis", "Units", "Accounts rate (average per plate for plate work)", "Unrounded", "Amount (half-up per payee)", "Rate source", "Claim"])
     for line in c["lines"]:
         for p in line["payees"]:
             payees.append([safe(v) for v in (line["label"], p["name"], line["basis"], p["units"], p["rate"], p["unrounded"], p["amount"], line["rate_source"], p["claim"] or "")])
@@ -526,5 +553,5 @@ def pdf(db, u, cid):
         for p in line["payees"]:
             footer.append(f"{line['label']} -> {p['name']}: Rs.{p['amount']} ({p['units']} x Rs.{p['rate']}, unrounded Rs.{p['unrounded']})")
     footer += ["", "Prepared by: ____________________   Checked by (Accounts): ____________________   Authorized signatory: ____________________"]
-    widths = [70, 28, 60] + [22] * 15 + [32, 40, 36, 30, 60]
-    return table_pdf(f"Wage comparison WC-{cid:05d}", meta, HEADERS, data, footer, widths, size=6), c
+    widths = [100] + [42] * len(CATS) + [54, 45, 52, 80]
+    return table_pdf(f"Wage comparison WC-{cid:05d}", meta, HEADERS, data, footer, widths, size=8), c

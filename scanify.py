@@ -110,7 +110,13 @@ COUNT_FIELDS = {
     "StreetMasterPlateCount": "street_master_plate", "LiquidMasterPlateCount": "liquid_master_plate",
 }
 CATEGORIES = ("H", "S", "L", "D", "M")
-SPEC_MAPPING = {"H": ["HouseCount"], "S": ["StreetCount"], "L": ["LiquidCount"], "D": ["DumpCount"]}
+SPEC_MAPPING = {
+    "H": ["HouseCount", "MasterPlateCount"],
+    "S": ["StreetCount", "StreetMasterPlateCount"],
+    "L": ["LiquidCount", "LiquidMasterPlateCount"],
+    "D": ["DumpCount"],
+    "M": [],  # All master plates are already included in their respective categories.
+}
 KINDS = {"ulbs", "employees", "fe_work", "property_counts"}
 RELATIONS = {"Self", "Works under this ID", "Shared team"}
 BACKOFF_SECONDS = float(os.environ.get("SCANIFY_BACKOFF", "2"))
@@ -262,7 +268,6 @@ def status(db):
         last_ulb_sync=ulb_sync, last_test=dict(last_test) if last_test else None,
         connection_verified=tested_ok,
         pending=["Token generation endpoint and credential contract", "Token expiry and refresh behaviour",
-                 "Relationship between master plate fields and the Accounts M category",
                  "Meaning of FE Total and EmpType", "BeatWiseHouseScanify endpoint, headers and response schema"])
 
 
@@ -789,61 +794,7 @@ def mappings(db):
 
 
 def active_mapping(db):
-    """Approved fields per category. A category without an approved mapping is None (unmapped)."""
-    result = {c: None for c in CATEGORIES}
-    for r in rows(db, "SELECT category,fields FROM scanify_category_mapping WHERE status='Approved' AND retired IS NULL"):
-        result[r["category"]] = json.loads(r["fields"])
-    return result
-
-
-def propose_mapping(db, u, p):
-    from accounts import finance
-    finance(u)
-    category = clean(p.get("category"), 2).upper()
-    require(category in CATEGORIES, "Choose H, S, L, D or M.")
-    fields = p.get("fields")
-    require(isinstance(fields, list) and 0 < len(fields) <= len(COUNT_FIELDS) and set(fields) <= set(COUNT_FIELDS) and len(set(fields)) == len(fields),
-            "Choose one or more distinct Scanify count fields.")
-    note = clean(p.get("note"), 1000)
-    require(note, "Explain the source or reason for this mapping.")
-    mid = insert(db, "scanify_category_mapping", category=category, fields=json.dumps(fields), status="Proposed", note=note,
-                 proposed_by=u["id"], proposed=now())
-    audit(db, u["id"], "Proposed Scanify category mapping", "scanify_mapping", mid, f"{category} = {' + '.join(fields)}")
-    return mid
-
-
-def load_spec_mappings(db, u):
-    """Propose the direct H/S/L/D mappings from the requirements. M stays unmapped."""
-    from accounts import finance
-    finance(u)
-    made = []
-    for category, fields in SPEC_MAPPING.items():
-        if not db.execute("SELECT 1 FROM scanify_category_mapping WHERE category=? AND retired IS NULL AND status IN ('Proposed','Approved')", (category,)).fetchone():
-            made.append(propose_mapping(db, u, {"category": category, "fields": fields, "note": "Initial direct mapping from the FieldLedger integration requirements; approve after checking a sample."}))
-    return made
-
-
-def decide_mapping(db, u, mid, p):
-    from accounts import sign
-    sign(u)
-    m = one(db, "SELECT * FROM scanify_category_mapping WHERE id=?", (mid,))
-    require(m["status"] == "Proposed", "Only a proposed mapping can be decided.")
-    decision = p.get("decision")
-    require(decision in {"Approve", "Reject"}, "Approve or reject the mapping.")
-    note = clean(p.get("note"), 1000)
-    if decision == "Reject":
-        require(note, "Give the reason for rejecting this mapping.")
-        db.execute("UPDATE scanify_category_mapping SET status='Rejected',approved_by=?,approved=? WHERE id=?", (u["id"], now(), mid))
-    else:
-        fields = set(json.loads(m["fields"]))
-        others = rows(db, "SELECT category,fields FROM scanify_category_mapping WHERE status='Approved' AND retired IS NULL AND category!=?", (m["category"],))
-        for other in others:
-            overlap = fields & set(json.loads(other["fields"]))
-            require(not overlap, f"{', '.join(sorted(overlap))} is already counted in category {other['category']}. A field may be used in only one category to avoid double counting.")
-        db.execute("UPDATE scanify_category_mapping SET retired=? WHERE category=? AND status='Approved' AND retired IS NULL", (now(), m["category"]))
-        db.execute("UPDATE scanify_category_mapping SET status='Approved',approved_by=?,approved=? WHERE id=?", (u["id"], now(), mid))
-    audit(db, u["id"], decision + " Scanify category mapping", "scanify_mapping", mid, note)
-    return mid
+    return SPEC_MAPPING
 
 
 def map_counts(record, mapping):
@@ -855,7 +806,7 @@ def map_counts(record, mapping):
     result = {}
     for category in CATEGORIES:
         fields = mapping.get(category)
-        if not fields:
+        if fields is None:
             result[category] = {"value": None, "status": "Unmapped", "fields": []}
             continue
         values = [record.get(COUNT_FIELDS[f]) for f in fields]
@@ -1011,6 +962,7 @@ def snapshot_detail(db, sid):
     if snap["kind"] == "property_counts":
         mapping = active_mapping(db)
         records = rows(db, "SELECT * FROM scanify_property_count WHERE snapshot=? ORDER BY emp_name COLLATE NOCASE,qr_emp_id", (sid,))
+        records = [r for r in records if any(r[field] != 0 for field in COUNT_FIELDS.values())]
         for r in records:
             r["issues"] = json.loads(r["issues"])
             r["categories"] = map_counts(r, mapping)
@@ -1051,7 +1003,7 @@ def fe_summary(records):
     return [{**v, "days": len(v["days"]), "total": fmt(v["total"])} for v in out.values()]
 
 
-def snapshot_xlsx(db, sid):
+def snapshot_xlsx(db, sid, staff=None):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     snap = snapshot_detail(db, sid)
@@ -1063,10 +1015,12 @@ def snapshot_xlsx(db, sid):
                   f"{snap.get('from_date') or ''} to {snap.get('to_date') or ''}", snap["source"], snap["fetched"], snap["status"]])
     if snap["kind"] == "property_counts":
         sheet.append(["Employee ID", "Employee Name", "House Count", "Street Count", "Liquid Count", "Dump Count", "Point Count",
-                      "Master Plate Count", "Street Master Plate Count", "Liquid Master Plate Count", "Mapping Status", "Issues"])
+                      "Master Plate Count", "Street Master Plate Count", "Liquid Master Plate Count", "Mapping Status", "Issues", "Actual working staff", *CATEGORIES])
         for r in snap["records"]:
             sheet.append([safe(v) for v in (r["qr_emp_id"], r["emp_name"], r["house"], r["street"], r["liquid"], r["dump"], r["point"],
-                                            r["master_plate"], r["street_master_plate"], r["liquid_master_plate"], r["mapping_status"], "; ".join(r["issues"]))])
+                                            r["master_plate"], r["street_master_plate"], r["liquid_master_plate"], r["mapping_status"], "; ".join(r["issues"]),
+                                            (staff or {}).get(str(r["qr_emp_id"])) or r["emp_name"],
+                                            *(r["categories"][c]["value"] for c in CATEGORIES))])
     elif snap["kind"] == "fe_work":
         sheet.append(["Date", "EmpCode", "EmpName", "EmpType", "ULB_Name", "Total (meaning unconfirmed)", "Issues"])
         for r in snap["records"]:

@@ -12,7 +12,7 @@ Navigation is grouped as **Overview**, **Operations**, **Finance**, **Reports** 
 
 ## 2. Map categories and identities
 
-- **Scanify Data → Category mapping.** Load the standard mappings (H = HouseCount, S = StreetCount, L = LiquidCount, D = DumpCount) and approve each one. M stays *unmapped* until you approve a mapping. Unmapped or missing counts are shown as such, never as zero.
+- **Scanify plate totals.** H combines house and house master plates, S combines street and street master plates, L combines liquid and liquid master plates, and D uses dump plates. The separate payable M count is zero because the master plates are included in H/S/L. Raw counts remain available in the Excel export.
 - **Scanify Data → Employees & identities.** Link each Scanify ID to the FieldLedger person who actually did the work (Self, Works under this ID, or Shared team). Duplicate names are flagged; check the ID, not the name. Confirming a new mapping closes the previous one from the effective date.
 
 ## 3. Fetch counts

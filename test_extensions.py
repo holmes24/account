@@ -292,6 +292,24 @@ class ScanifyIntegration(Base):
         book = load_workbook(io.BytesIO(raw.content))
         self.assertIn("Period summary", book.sheetnames)
 
+    def test_fe_sheet_direct_from_scanify_without_supervisor(self):
+        self.sync_basics()
+        self.addCleanup(setattr, self.fake, "fe", self.fake.fe)
+        self.fake.fe = [{"date":"06/01/2026", "EmpCode":"FE1", "EmpName":"FE Worker", "EmpType":"Day", "ULB_Name":"Fixture", "Total":4}]
+        job = self.job(kind="fe_work", app_id="3098", from_date="2026-01-01", to_date="2026-01-31")
+        body = dict(ulb="Fixture", app_id="3098", wage_type="FE wages", snapshot=job["snapshot"],
+                    period_from="2026-01-01", period_to="2026-01-31",
+                    lines=[dict(label="FE Worker", role="FE", book_ref='["FE1","Day"]', basis="Per FE unit",
+                                payees=[dict(name="FE Worker", rate="8")])])
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        saved = self.ok(self.acct.get(f"/api/wage-comparisons/{cid}"))
+        self.assertEqual(saved["total"], "32")
+        self.assertIsNone(saved["field_doc"])
+        for client, action in [(self.acct,"Submit"), (self.sig,"Approve")]:
+            saved = self.ok(self.acct.get(f"/api/wage-comparisons/{cid}"))
+            self.ok(client.post(f"/api/wage-comparisons/{cid}/action", json=dict(action=action, version=saved["version"], note="Fixture")))
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}/xlsx").status_code, 200)
+
     def test_property_counts_validation_privacy_and_mapping(self):
         self.sync_basics()
         self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": ""}))
@@ -314,18 +332,12 @@ class ScanifyIntegration(Base):
         self.assertIsNone(bad["liquid"])
         self.assertTrue(any("LiquidMasterPlateCount is missing" in i for i in bad["issues"]))
         good = next(r for r in snap["records"] if r["qr_emp_id"] == 152)
-        self.assertEqual(good["categories"]["M"]["status"], "Unmapped")
-        # Propose defaults; approval belongs to a signatory and fields cannot be double counted.
-        ids = self.ok(self.acct.post("/api/scanify/mappings", json={"load_defaults": True}))["ids"]
-        for mid in ids:
-            self.assertNotEqual(self.acct.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}).status_code, 200)
-            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve", "note": "Checked sample"}))
-        double = self.ok(self.acct.post("/api/scanify/mappings", json={"category": "M", "fields": ["StreetCount", "MasterPlateCount"], "note": "test"}))["id"]
-        self.assertEqual(self.sig.post(f"/api/scanify/mappings/{double}", json={"decision": "Approve"}).status_code, 400)
-        snap = self.acct.get(f"/api/scanify/snapshots/{job['snapshot']}").json()
-        good = next(r for r in snap["records"] if r["qr_emp_id"] == 152)
-        self.assertEqual((good["categories"]["H"]["value"], good["categories"]["S"]["value"], good["categories"]["M"]["status"]), (700, 57, "Unmapped"))
-        self.assertTrue(good["mapping_status"].startswith("Unmapped"))
+        self.assertEqual(good["categories"]["H"]["value"], 705)
+        self.assertEqual(good["categories"]["S"]["value"], 57)
+        self.assertEqual(good["categories"]["M"]["value"], 0)
+        record = dict(good, street_master_plate=3, liquid_master_plate=2)
+        mapped = scanify.map_counts(record, scanify.SPEC_MAPPING)
+        self.assertEqual([mapped[k]["value"] for k in "HSLDM"], [705, 60, 32, 2, 0])
 
     def test_slow_response_timeout_and_overlapping_snapshots(self):
         self.sync_basics()
@@ -441,24 +453,15 @@ class WageComparisons(Base):
         self.job(kind="employees", app_id="3098")
         self.ok(self.sig.post("/api/integrations/scanify/settings", json={"house_url": "http://localhost:36926/api/Get/GetHouseScanifyDetailsData"}))
         job = self.job(kind="property_counts", app_id="3098", from_date="2026-08-03", to_date="2026-08-09")
-        for mid in self.ok(self.acct.post("/api/scanify/mappings", json={"load_defaults": True}))["ids"]:
-            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}))
-        for m in self.acct.get("/api/scanify/mappings").json()["mappings"]:
-            if m["status"] == "Proposed" and m["category"] != "M":
-                self.sig.post(f"/api/scanify/mappings/{m['id']}", json={"decision": "Approve"})
         line = dict(label="Team Aniket", qr_emp_id=132, actual_staff="Worker B", field=dict(h=640, s=90, l=60, d=0, m=0),
-                    rate_source="Rate card", payees=[dict(name="Worker B", rate="8", person=self.w2)])
+                    payees=[dict(name="Worker B", rate="8", person=self.w2)])
         body = dict(ulb="Sample Nagar Panchayat", app_id="3098", period_from="2026-08-03", period_to="2026-08-09", snapshot=job["snapshot"], lines=[line])
         wrong = dict(body, period_to="2026-08-10")
         self.assertEqual(self.acct.post("/api/wage-comparisons/preview", json=wrong).status_code, 400, "Snapshot period must match")
         result = self.ok(self.acct.post("/api/wage-comparisons/preview", json=body))
         issues = " ".join(result["issues"])
-        self.assertIn("M: no approved mapping", issues)
         self.assertIn("Identity not confirmed", issues)
         self.assertEqual((result["lines"][0]["accepted"]["h"], result["lines"][0]["accepted"]["s"]), (640, 87))
-        if self.acct.get("/api/scanify/mappings").json()["active"]["M"] is None:
-            mid = self.ok(self.acct.post("/api/scanify/mappings", json={"category": "M", "fields": ["MasterPlateCount"], "note": "Fixture decision for tests"}))["id"]
-            self.ok(self.sig.post(f"/api/scanify/mappings/{mid}", json={"decision": "Approve"}))
         iid = self.ok(self.acct.post("/api/scanify/identities", json=dict(app_id="3098", qr_emp_id=132, relation="Works under this ID", actual_name="Worker B",
                                                                      person=self.w2, effective_from="2026-08-01", note="Coordinator confirmed")))["id"]
         self.ok(self.acct.post(f"/api/scanify/identities/{iid}", json=dict(decision="Confirm", note="Call ref 7")))

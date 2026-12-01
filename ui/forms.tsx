@@ -18,7 +18,7 @@ export function Entry({type,s,close,save}:any){
  let title={people:'Add team member',beneficiaries:'Add beneficiary',mappings:'Verify beneficiary mapping',rates:'Publish dated rate',payments:'Record payment'}[type];
  return <Modal title={title} onClose={close}><Form cancel={close} onSave={d=>save(type,d)}>{fields[type]}</Form></Modal>
 }
-const categories={Expenses:expenseCategories,Wages:['Regular wages','FE wages','Scanning'],Fooding:['Weekly roster','Breakfast','Lunch','Dinner','Expense meal claim'],Advances:['Advance request']};
+const categories={Expenses:expenseCategories,Wages:['Regular wages','FE wages'],Fooding:['Weekly roster','Breakfast','Lunch','Dinner','Expense meal claim'],Advances:['Advance request']};
 const advanceKeys=['department','prior_advance_status','last_advance_date','last_advance_amount','prior_expense_status','last_expense_submitted_date','last_expense_amount','requested_period','advance_purpose'];
 export function ClaimForm({kind,s,close,save,seed}:any){
  const [worker,W]=useState(String(seed?.person||'')),[start,S]=useState(seed?.date||(seed&&!seed.manual?'':dateStr())),[end,E]=useState(seed?.date||(seed&&!seed.manual?'':dateStr())),[ulb,U]=useState(seed?.ulb||''),[lines,L]=useState<any[]>(seed?.lines?.length?seed.lines.map(l=>({...l,description:seed.description,source:seed.source,date:seed.date||'',gross:''})):[{category:seed?.category||categories[kind][0],basis:'Claimed amount',qty:'1',gross:seed?.amount||'',date:seed?.date||(seed&&!seed.manual?'':dateStr()),unit_rate:'',description:seed?.description||'',source:seed?.source||'',locator:seed?.locator||''}]);
