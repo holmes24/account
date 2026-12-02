@@ -13,10 +13,10 @@ function useJob(onDone:()=>void){
 
 export function JobBanner({job}:{job:any}){if(!job)return null;return <div className={'jobbar '+(job.status==='Failed'?'bad':'')}><div className="row spread"><b>{kinds[job.kind]} synchronization #{job.id}</b><Pill v={job.status}/></div><div className="progress"><i style={{width:(job.progress||0)+'%'}}/></div><small>{job.message}</small>{job.error&&<pre className="joberr">{job.error}</pre>}</div>}
 
-function UlbPicker({value,onChange,relevantFirst=true}:any){
+function UlbPicker({value,onChange,allowAll=false}:any){
  const [q,Q]=useState('');const [ulbs]=useLoad<any[]>('scanify/ulbs?search='+encodeURIComponent(q),[]);
  return <div className="ulbpick"><input placeholder="Search ULB name or AppId…" value={q} onChange={e=>Q(e.target.value)} aria-label="Search ULB"/>
- <select value={value||''} onChange={e=>onChange(e.target.value,(ulbs||[]).find(u=>u.app_id===e.target.value))} aria-label="ULB"><option value="">Select ULB…</option>{(ulbs||[]).map(u=><option key={u.app_id} value={u.app_id}>{u.relevant?'★ ':''}{u.name} · {u.app_id}{u.missing_since?' (no longer listed)':''}</option>)}</select></div>
+ <select value={value||''} onChange={e=>onChange(e.target.value,(ulbs||[]).find(u=>u.app_id===e.target.value))} aria-label="ULB"><option value="">Select ULB…</option>{allowAll&&<option value="all">All ULBs</option>}{(ulbs||[]).map(u=><option key={u.app_id} value={u.app_id}>{u.relevant?'★ ':''}{u.name} · {u.app_id}{u.missing_since?' (no longer listed)':''}</option>)}</select></div>
 }
 
 export function ScanifyData({s,useForComparison}:any){
@@ -28,11 +28,11 @@ export function ScanifyData({s,useForComparison}:any){
 function Fetch({s,useForComparison}:any){
  const [status,,reloadStatus]=useLoad<any>('integrations/scanify');
  const [app,A]=useState(''),[ulb,U]=useState<any>(null),[emp,E]=useState('-1'),[from,F]=useState(''),[to,To]=useState(''),[kind,K]=useState('property_counts'),[err,Er]=useState(''),[doc,D]=useState('');
- const [employees]=useLoad<any[]>(app?'scanify/employees?app_id='+app:null,[app]);
+ const [employees]=useLoad<any[]>(app&&app!=='all'?'scanify/employees?app_id='+app:null,[app]);
  const [snapId,Snap]=useState<number|null>(null);
  const [job,J]=useJob(()=>{reloadStatus()});
  useEffect(()=>{if(job?.status==='Succeeded'&&job.snapshot)Snap(job.snapshot)},[job]);
- const start=async()=>{const r=await api('scanify/jobs',{kind,app_id:app,from_date:from,to_date:to,user_id:emp,search:''});J(await api('scanify/jobs/'+r.id))};
+ const start=async()=>{Snap(null);const r=await api('scanify/jobs',{kind,app_id:app==='all'?null:app,all_ulbs:app==='all',from_date:from,to_date:to,user_id:emp,search:''});J(await api('scanify/jobs/'+r.id))};
  const sheets=(s.documents||[]).filter(d=>/\.(xlsx|xls|csv)$/i.test(d.name));
  return <div className="wb-grid">
  <Section title="Retrieve Scanify data" sub="Data is fetched on the server in the background. Fetching never creates wages, approves a claim or records a payment."
@@ -40,19 +40,19 @@ function Fetch({s,useForComparison}:any){
   {status&&!status.token_configured&&<Note kind="warn">Scanify is not configured. A Signatory can add the token under Integrations. You can still import an Excel export below.</Note>}
   {status&&kind==='property_counts'&&!status.house_configured&&<Note kind="warn">The House Scanify details URL is not configured. Set the House URL in Integrations or import an export.</Note>}
   <div className="fields four">
-   <L label="ULB" wide><UlbPicker value={app} onChange={(v,u)=>{A(v);U(u)}}/></L>
+   <L label="ULB" wide><UlbPicker allowAll value={app} onChange={(v,u)=>{A(v);U(u);E('-1')}}/></L>
    <L label="Data type"><select value={kind} onChange={e=>K(e.target.value)}><option value="property_counts">Property counts (House Scanify)</option><option value="fe_work">FE work</option></select></L>
    <L label="Employee">{kind==='property_counts'?<select value={emp} onChange={e=>E(e.target.value)}><option value="-1">All employees (-1)</option>{(employees||[]).map(x=><option key={x.id} value={x.qr_emp_id}>{x.name} · {x.qr_emp_id}{x.duplicate_name?' (same name as another ID)':''}</option>)}</select>:<input disabled value="All (FE API has no employee filter)"/>}</L>
    <L label="From date"><input type="date" value={from} onChange={e=>F(e.target.value)}/></L>
    <L label="To date"><input type="date" value={to} onChange={e=>To(e.target.value)}/></L>
   </div>
-  <div className="row gap"><Busy label="Fetch from Scanify" disabled={!app||!from||!to} run={start}/>{app&&<Busy cls="soft" label="Sync employees for this ULB" run={async()=>{const r=await api('scanify/jobs',{kind:'employees',app_id:app});J(await api('scanify/jobs/'+r.id))}}/>}</div>
+  <div className="row gap"><Busy label="Fetch from Scanify" disabled={!app||!from||!to} run={start}/>{app&&app!=='all'&&<Busy cls="soft" label="Sync employees for this ULB" run={async()=>{const r=await api('scanify/jobs',{kind:'employees',app_id:app});J(await api('scanify/jobs/'+r.id))}}/>}</div>
   <Note>Long date ranges can take several minutes. You can leave this page; the job continues and appears in the history. Overlapping periods are stored as separate snapshots and are never added together.</Note>
   <JobBanner job={job}/>
   <h3 className="mt">Import Excel fallback</h3>
   <p className="muted">Upload the Scanify export in Document intake first. Columns must use the Scanify names (qrEmpId, qrEmpName, HouseCount … or date, EmpCode, EmpName, EmpType, ULB_Name, Total).</p>
   <div className="fields four"><L label="Export file" wide><select value={doc} onChange={e=>D(e.target.value)}><option value="">Select spreadsheet…</option>{sheets.map(d=><option key={d.id} value={d.id}>{d.name} · {ddmmyyyy(d.received)}</option>)}</select></L></div>
-  <Busy cls="soft" label="Import as snapshot" disabled={!doc||!app||!from||!to} run={async()=>{const r=await api('scanify/import',{kind,doc:Number(doc),app_id:app,from_date:from,to_date:to});Snap(r.id);if(r.issues?.length)Er(r.issues.length+' rows need review. Open the snapshot to see them.')}}/>
+  <Busy cls="soft" label="Import as snapshot" disabled={!doc||!app||app==='all'||!from||!to} run={async()=>{const r=await api('scanify/import',{kind,doc:Number(doc),app_id:app,from_date:from,to_date:to});Snap(r.id);if(r.issues?.length)Er(r.issues.length+' rows need review. Open the snapshot to see them.')}}/>
   <ErrorText e={err}/>
  </Section>
  {snapId&&<SnapshotView id={snapId} useForComparison={useForComparison}/>}

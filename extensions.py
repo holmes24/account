@@ -190,6 +190,106 @@ def build_router(user):
             raw, c = wc.pdf(db, u, cid)
         return _file(raw, f"Wage-comparison-WC{cid:05d}.pdf", "application/pdf")
 
+    # ---------------- Bank details for wage payees ----------------
+    import bank_details as bd
+
+    @r.get("/bank-details")
+    def bank_list(search: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": bd.listing(db, u, search), "sources": bd.SOURCES, "relations": bd.RELATIONS}
+
+    @r.get("/bank-details/employees")
+    def bank_employees(source: str = "", ulb: str = "", search: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"employees": bd.employees(db, u, source, ulb, search), "ulbs": bd.ulbs(db, u)}
+
+    @r.get("/bank-details/suggest")
+    def bank_suggest(name: str = "", code: str = "", u=Depends(user)):
+        with connect() as db:
+            return bd.suggestions(db, u, name, code)
+
+    @r.post("/bank-details")
+    def bank_new(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": bd.create(db, u, p)}
+
+    @r.post("/bank-details/{bid}")
+    def bank_edit(bid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": bd.update(db, u, bid, p)}
+
+    @r.post("/bank-details/{bid}/delete")
+    def bank_delete(bid: int, u=Depends(user)):
+        with transaction() as db:
+            return bd.remove(db, u, bid)
+
+    @r.post("/bank-details/{bid}/restore")
+    def bank_restore(bid: int, u=Depends(user)):
+        with transaction() as db:
+            return {"id": bd.restore(db, u, bid)}
+
+    @r.get("/wage-comparisons/{cid}/payees")
+    def wc_payees(cid: int, u=Depends(user)):
+        with connect() as db:
+            return bd.payees(db, u, cid)
+
+    @r.post("/wage-comparisons/payees/{pid}/bank")
+    def wc_payee_bank(pid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": bd.assign_payee(db, u, pid, p)}
+
+    @r.get("/wage-comparisons/{cid}/bank-sheet")
+    def wc_bank_sheet(cid: int, paid_from: str = "", remark: str = "", u=Depends(user)):
+        with transaction() as db:
+            raw = bd.bank_sheet(db, u, cid, paid_from, remark)
+        return _file(raw, f"Bank-payments-WC{cid:05d}.xlsx")
+
+    @r.get("/bank-sheets")
+    def period_bank_sheet(start: str, end: str, wage_type: str = "", paid_from: str = "", remark: str = "", rows: str = "unpaid", u=Depends(user)):
+        with transaction() as db:
+            raw = bd.period_sheet(db, u, start, end, wage_type, paid_from, remark, rows != "all")
+        return _file(raw, f"Bank-payments-{start}-to-{end}.xlsx")
+
+    # ---------------- Wage payments (marking approved wages paid) ----------------
+    import wage_payments as wp
+
+    @r.post("/wage-payments")
+    def wage_pay(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return wp.mark_paid(db, u, p)
+
+    @r.post("/wage-payments/{wid}/reverse")
+    def wage_pay_reverse(wid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": wp.reverse(db, u, wid, p)}
+
+    @r.get("/wage-payments")
+    def wage_pay_list(start: str = "", end: str = "", ulb: str = "", wage_type: str = "", search: str = "", reversed: str = "", u=Depends(user)):
+        with connect() as db:
+            return wp.listing(db, u, start, end, ulb, wage_type, search, reversed == "1")
+
+    @r.get("/wage-payments/xlsx")
+    def wage_pay_xlsx(start: str = "", end: str = "", ulb: str = "", wage_type: str = "", search: str = "", u=Depends(user)):
+        with connect() as db:
+            raw = wp.xlsx(db, u, start=start, end=end, ulb=ulb, wage_type=wage_type, search=search)
+        return _file(raw, "Paid-wages.xlsx")
+
+    @r.get("/wage-payments/status")
+    def wage_pay_status(u=Depends(user)):
+        with connect() as db:
+            return wp.status_counts(db, u)
+
+    @r.post("/wage-payments/import")
+    def wage_pay_import(p: dict, u=Depends(user)):
+        commit = bool(p.get("commit"))
+        with (transaction() if commit else connect()) as db:
+            return wp.import_preview(db, u, p.get("document"), p.get("paid_on") or "", p.get("paid_from") or "", commit)
+
+    @r.post("/wage-comparisons/{cid}/pc-name")
+    def wc_pc_name(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": bd.set_pc_name(db, u, cid, p)}
+
     # ---------------- Expense policies ----------------
     import expense_policies as ep
 

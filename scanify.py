@@ -573,13 +573,16 @@ def apply_employees(db, app_id, records, actor):
 # Background jobs
 # ---------------------------------------------------------------------------
 
-def _params(p):
+def _params(p, allow_bulk=False):
     kind = clean(p.get("kind"), 40)
     require(kind in KINDS, "Choose ULBs, employees, FE work or property counts.")
     params = {}
     app = clean(p.get("app_id"), 20)
     if kind != "ulbs":
-        if kind == "employees" and not app:
+        if allow_bulk and p.get("all_ulbs") is True and kind in {"fe_work","property_counts"}:
+            require(not app and str(p.get("user_id", "-1")) == "-1", "All ULBs requires all employees.")
+            params["all_ulbs"] = True
+        elif kind == "employees" and not app:
             params["app_id"] = None  # all ULBs marked relevant by Accounts
         else:
             require(app.isdigit(), "Select a ULB.")
@@ -599,7 +602,7 @@ def _params(p):
 def create_job(db, u, p, retry_of=None):
     from accounts import finance
     finance(u)
-    kind, params = _params(p)
+    kind, params = _params(p, allow_bulk=True)
     secret, _ = token()
     require(secret, "Scanify is not configured. Set the bearer token in Integrations or import an Excel export instead.")
     if kind == "property_counts":
@@ -632,6 +635,17 @@ def _finish(jid, status_, message, error="", snapshot=None):
                    (status_, message[:1000], error[:2000], snapshot, now(), jid))
 
 
+def _fetch_work(cfg, kind, params, actor, jid):
+    headers = {"AppId": params["app_id"], "FromDate": params["from_date"], "ToDate": params["to_date"], "SearchString": params.get("search", "")}
+    if kind == "property_counts":
+        headers["UserId"] = params["user_id"]
+    data = request(cfg, kind, headers)
+    records, issues = (validate_property_counts if kind == "property_counts" else validate_fe)(data)
+    with transaction() as db:
+        sid, new = save_snapshot(db, kind, params, records, issues, "API", actor, jid)
+    return sid, new, records, issues
+
+
 def run_job(job):
     jid = job["id"]
     params = json.loads(job["params"])
@@ -649,22 +663,29 @@ def run_job(job):
                 summary = apply_ulbs(db, records, actor)
             _finish(jid, "Succeeded", f"{summary['total']} ULBs synchronized, {summary['renamed']} renamed, {summary['missing']} no longer listed (kept)."
                     + ("" if new else " Content unchanged since the last snapshot.") + (f" {len(issues)} invalid rows ignored." if issues else ""), "\n".join(issues[:50]), sid)
-        elif job["kind"] == "employees":
+        elif job["kind"] == "employees" or params.get("all_ulbs"):
             targets = [params["app_id"]] if params.get("app_id") else None
             if targets is None:
                 with connect() as db:
-                    targets = [r[0] for r in db.execute("SELECT app_id FROM scanify_ulb WHERE relevant=1 ORDER BY name")]
+                    query = "SELECT app_id FROM scanify_ulb WHERE missing_since IS NULL ORDER BY name" if params.get("all_ulbs") else "SELECT app_id FROM scanify_ulb WHERE relevant=1 ORDER BY name"
+                    targets = [r[0] for r in db.execute(query)]
+                if params.get("all_ulbs"):
+                    require(targets, "Synchronize the ULB list first.")
                 require(targets, "Mark at least one ULB as relevant before synchronizing all employees.")
             failures, done, lock = [], [0], threading.Lock()
             last_snapshot = [None]
 
             def one_ulb(app):
                 try:
-                    data = request(cfg, "employees", {"AppId": app})
-                    records, issues = validate_employees(data)
-                    with transaction() as db:
-                        sid, _ = save_snapshot(db, "employees", {"app_id": app}, records, issues, "API", actor, jid)
-                        apply_employees(db, app, records, actor)
+                    if params.get("all_ulbs"):
+                        scoped = {k:v for k,v in params.items() if k != "all_ulbs"}
+                        sid, _, _, _ = _fetch_work(cfg, job["kind"], dict(scoped, app_id=app), actor, jid)
+                    else:
+                        data = request(cfg, "employees", {"AppId": app})
+                        records, issues = validate_employees(data)
+                        with transaction() as db:
+                            sid, _ = save_snapshot(db, "employees", {"app_id": app}, records, issues, "API", actor, jid)
+                            apply_employees(db, app, records, actor)
                     last_snapshot[0] = sid
                 except ValueError as e:
                     with lock:
@@ -675,7 +696,11 @@ def run_job(job):
 
             with ThreadPoolExecutor(max_workers=max(1, min(int(cfg["concurrency"]), len(targets)))) as pool:
                 list(pool.map(one_ulb, targets))
-            if failures and len(failures) == len(targets):
+            if params.get("all_ulbs"):
+                count = len(targets) - len(failures)
+                state = "Succeeded" if not failures else ("Partially failed" if count else "Failed")
+                _finish(jid, state, f"{count} of {len(targets)} ULBs fetched. See Snapshots for each ULB.", "\n".join(failures))
+            elif failures and len(failures) == len(targets):
                 _finish(jid, "Failed", "No employee lists were synchronized. Existing employee records are unchanged.", "\n".join(failures))
             elif failures:
                 _finish(jid, "Partially failed", f"{len(targets) - len(failures)} of {len(targets)} ULBs synchronized. Failed ULBs keep their previous employee lists.", "\n".join(failures), last_snapshot[0])
@@ -683,15 +708,7 @@ def run_job(job):
                 _finish(jid, "Succeeded", f"Employees synchronized for {len(targets)} ULB(s).", "", last_snapshot[0])
         else:
             kind = job["kind"]
-            headers = {"AppId": params["app_id"], "FromDate": params["from_date"], "ToDate": params["to_date"], "SearchString": params.get("search", "")}
-            if kind == "property_counts":
-                headers = {"AppId": params["app_id"], "UserId": params["user_id"], **{k: headers[k] for k in ("FromDate", "ToDate", "SearchString")}}
-            _progress(jid, 10, "Waiting for Scanify. Long date ranges can take several minutes.")
-            data = request(cfg, kind, headers)
-            _progress(jid, 80, "Validating the response")
-            records, issues = (validate_property_counts if kind == "property_counts" else validate_fe)(data)
-            with transaction() as db:
-                sid, new = save_snapshot(db, kind, params, records, issues, "API", actor, jid)
+            sid, new, records, issues = _fetch_work(cfg, kind, params, actor, jid)
             _finish(jid, "Succeeded", f"{len(records)} records saved as snapshot #{sid}" + ("" if new else " (identical to an existing snapshot; no duplicate created)")
                     + (f"; {len(issues)} issues need review." if issues else "."), "\n".join(issues[:100]), sid)
     except ValueError as e:

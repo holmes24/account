@@ -13,3 +13,6 @@ outputs/
 *.db-journal
 *.db-wal
 secrets/
+.uv-cache/
+.publish-checkout/
+wage-test-samples/
