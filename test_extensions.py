@@ -272,6 +272,16 @@ class ScanifyIntegration(Base):
             self.assertEqual([m["actual_name"] for m in scanify.identity_on(db, "3098", 152, "2026-03-05")], ["Worker B"])
             self.assertEqual(db.execute("SELECT name FROM scanify_employee WHERE app_id='3098' AND qr_emp_id=152").fetchone()[0], "Worker P")
 
+    def test_fetch_all_ulbs_for_period(self):
+        self.sync_basics()
+        for kind, endpoint in [("fe_work","GetFEWorkDetailsData"), ("property_counts","GetHouseScanifyDetailsData")]:
+            start = len(self.fake.calls)
+            job = self.job(kind=kind, all_ulbs=True, from_date="2026-06-08", to_date="2026-06-14")
+            self.assertEqual(job["status"], "Succeeded", job)
+            calls = [r for r in self.fake.calls[start:] if r.url.path.endswith(endpoint)]
+            self.assertEqual({r.headers["AppId"] for r in calls}, {str(x["Value"]) for x in self.fake.ulbs})
+            self.assertTrue(all(r.headers["FromDate"]=="2026-06-08" and r.headers["ToDate"]=="2026-06-14" for r in calls))
+
     def test_fe_import_dates_duplicates_and_headers(self):
         self.sync_basics()
         job = self.job(kind="fe_work", app_id="3098", from_date="2026-01-01", to_date="2026-11-23", search="")
@@ -528,6 +538,205 @@ class WageComparisons(Base):
         self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}").json()["status"], "Revised")
         self.assertEqual(self.acct.get(f"/api/wage-comparisons/{new}").json()["total"], "390")
 
+
+class BankDetails(WageComparisons):
+    """Reusable bank details for wage payees; the account holder may differ from the employee."""
+    test_revision_and_exports = test_approval_is_separate_from_claims_and_payments = None
+    test_real_example_shared_teams_rounding_and_unique_plates = test_lower_count_per_category_and_accounts_rate = None
+    test_missing_counts_block_and_are_not_zero = test_snapshot_comparison_requires_mapping_and_identity = None
+
+    def test_saved_once_reused_and_assigned_after_approval(self):
+        bad = dict(bank="Fixture Bank", name="Sunita Pathan", account_no="12ab", ifsc="SBIN0001234")
+        self.assertEqual(self.acct.post("/api/bank-details", json=bad).status_code, 400, "Account number is checked")
+        self.assertEqual(self.acct.post("/api/bank-details", json=dict(bad, account_no="123456789", ifsc="SBIN123")).status_code, 400, "IFSC is checked")
+        self.assertNotEqual(self.field.post("/api/bank-details", json=dict(bad, account_no="123456789")).status_code, 200, "Finance only")
+        bid = self.ok(self.acct.post("/api/bank-details", json=dict(name="Sunita Pathan", account_no="1234 5678 9012", ifsc="sbin0001234",
+                                                                     bank="SBI", employee_name="Farhan Pathan", relation="Family", source="FE", emp_code="FE-77")))["id"]
+        self.assertEqual(self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="Someone", account_no="123456789012", ifsc="SBIN0001234")).status_code, 400, "Same account is selected, not saved twice")
+        saved = next(x for x in self.acct.get("/api/bank-details").json()["items"] if x["id"] == bid)
+        self.assertEqual((saved["name"], saved["employee_name"], saved["ifsc"], saved["account_no"]), ("Sunita Pathan", "Farhan Pathan", "SBIN0001234", "123456789012"))
+        self.ok(self.acct.post(f"/api/bank-details/{bid}", json=dict(pc_name="Later Coordinator")))
+        self.assertEqual(self.acct.post(f"/api/bank-details/{bid}", json=dict(ifsc="BAD")).status_code, 400, "IFSC is checked on edit")
+        self.assertEqual([x["id"] for x in self.acct.get("/api/bank-details/suggest?code=FE-77").json()], [bid])
+
+        body = self.manual([self.team("Team B", (10, 0, 0, 0, 0), [dict(name="Farhan Pathan", rate="5"), dict(name="Bhushan Raut", rate="5")])],
+                           period_from="2026-11-01", period_to="2026-11-07")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        v = lambda: self.acct.get(f"/api/wage-comparisons/{cid}").json()["version"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=v())))
+        self.ok(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v())))
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}/bank-sheet").status_code, 400, "Every payee needs bank details first")
+        payees = self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()
+        farhan = next(x for x in payees if x["name"] == "Farhan Pathan")
+        bhushan = next(x for x in payees if x["name"] == "Bhushan Raut")
+        before = self.acct.get(f"/api/wage-comparisons/{cid}").json()
+        self.ok(self.acct.post(f"/api/wage-comparisons/payees/{farhan['id']}/bank", json=dict(beneficiary=bid)))
+        own = self.ok(self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="Bhushan Raut", account_no="555566667777", ifsc="HDFC0000123")))["id"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/payees/{bhushan['id']}/bank", json=dict(beneficiary=own)))
+        after = self.acct.get(f"/api/wage-comparisons/{cid}").json()
+        self.assertEqual((after["status"], after["total"]), (before["status"], before["total"]), "Bank details never change the approved sheet")
+        self.assertEqual([x["id"] for x in self.acct.get("/api/bank-details/suggest?name=farhan pathan").json()], [bid], "Used before, so it is suggested next time")
+        raw = self.acct.get(f"/api/wage-comparisons/{cid}/bank-sheet")
+        self.assertEqual(raw.status_code, 200, raw.text)
+        values = [c.value for row in load_workbook(io.BytesIO(raw.content)).active.iter_rows() for c in row]
+        for expected in ("Sunita Pathan", "Farhan Pathan", "123456789012", "SBIN0001234", "Later Coordinator", "Family", 50.0, 100.0):
+            self.assertIn(expected, values)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM payment WHERE beneficiary=?", (bid,)).fetchone()[0], 0, "The sheet records no payment")
+
+
+    def test_delete_unused_and_archive_used_bank_details(self):
+        spare = self.ok(self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="Spare Account", account_no="80808080", ifsc="UTIB0000001")))["id"]
+        self.assertNotEqual(self.field.post(f"/api/bank-details/{spare}/delete", json={}).status_code, 200, "Finance only")
+        self.assertTrue(self.ok(self.acct.post(f"/api/bank-details/{spare}/delete", json={}))["deleted"])
+        self.assertNotIn(spare, [x["id"] for x in self.acct.get("/api/bank-details").json()["items"]])
+        used = self.ok(self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="Used Account", account_no="90909090", ifsc="UTIB0000002")))["id"]
+        body = self.manual([self.team("Team Del", (4, 0, 0, 0, 0), [dict(name="Del Worker", rate="5")])], period_from="2026-11-10", period_to="2026-11-11")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        pid = self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()[0]["id"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/payees/{pid}/bank", json=dict(beneficiary=used)))
+        result = self.ok(self.acct.post(f"/api/bank-details/{used}/delete", json={}))
+        self.assertEqual((result["deleted"], result["archived"]), (False, True), "Used details are archived, not deleted")
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()[0]["holder"], "Used Account", "The sheet keeps its account")
+        self.assertEqual(self.acct.get("/api/bank-details/suggest?name=Used Account").json(), [], "Archived details are not suggested")
+        self.assertIn("archived", self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="X", account_no="90909090", ifsc="UTIB0000002")).json()["detail"])
+        self.ok(self.acct.post(f"/api/bank-details/{used}/restore", json={}))
+        self.assertEqual([x["id"] for x in self.acct.get("/api/bank-details/suggest?name=Used Account").json()], [used])
+
+    def test_edit_account_number_in_place_or_as_new_version(self):
+        bid = self.ok(self.acct.post("/api/bank-details", json=dict(bank="Fixture Bank", name="Typo Holder", account_no="70707070", ifsc="UTIB0000003")))["id"]
+        same = self.ok(self.acct.post(f"/api/bank-details/{bid}", json=dict(name="Right Holder", account_no="70707071", ifsc="UTIB0000004")))["id"]
+        self.assertEqual(same, bid, "Unused details are corrected in place")
+        row = next(x for x in self.acct.get("/api/bank-details").json()["items"] if x["id"] == bid)
+        self.assertEqual((row["name"], row["account_no"], row["ifsc"]), ("Right Holder", "70707071", "UTIB0000004"))
+        body = self.manual([self.team("Team Edit", (2, 0, 0, 0, 0), [dict(name="Edit Worker", rate="5")])], period_from="2026-11-12", period_to="2026-11-13")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        pid = self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()[0]["id"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/payees/{pid}/bank", json=dict(beneficiary=bid)))
+        self.assertEqual(self.ok(self.acct.post(f"/api/bank-details/{bid}", json=dict(account_no="70707072")))["id"], bid, "Wage sheet use alone still edits in place")
+        with connect() as db:
+            db.execute("INSERT INTO payment(type,person,beneficiary,amount,date,ref,purpose) VALUES('Bank payment',?,?,'10','2026-11-14','EDIT-REF-1','fixture')", (self.w1, bid))
+            db.commit()
+        new = self.ok(self.acct.post(f"/api/bank-details/{bid}", json=dict(account_no="70707073")))["id"]
+        self.assertNotEqual(new, bid, "Paid account is kept; the correction is a new record")
+        items = {x["id"]: x for x in self.acct.get("/api/bank-details").json()["items"]}
+        self.assertTrue(items[bid]["archived"])
+        self.assertEqual((items[bid]["account_no"], items[new]["account_no"]), ("70707072", "70707073"))
+        self.assertEqual(self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()[0]["beneficiary"], new, "Sheet payees move to the corrected account")
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT beneficiary FROM payment WHERE ref='EDIT-REF-1'").fetchone()[0], bid, "Payment keeps the account it was paid to")
+
+    def test_bank_sheet_side_by_side_period_sheet_and_pc_name(self):
+        self.assertEqual(self.acct.post("/api/bank-details", json=dict(name="No Bank", account_no="61616161", ifsc="UTIB0000009")).status_code, 400, "Bank name is required")
+        own = self.ok(self.acct.post("/api/bank-details", json=dict(bank="SARASWAT CO-OPERATIVE BANK", name="Santosh Kadam", account_no="510000000530990", ifsc="SRCB0000345")))["id"]
+        body = self.manual([self.team("Santosh & Shalini", (400, 19, 0, 0, 0), [dict(name="Santosh Kadam", rate="8"), dict(name="Shalini Kadam", rate="8")])],
+                           period_from="2026-06-08", period_to="2026-06-14")
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        v = lambda: self.acct.get(f"/api/wage-comparisons/{cid}").json()["version"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=v())))
+        self.ok(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v())))
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/pc-name", json=dict(pc_name="Vaibhav Sir")))
+        for y in self.acct.get(f"/api/wage-comparisons/{cid}/payees").json():
+            self.ok(self.acct.post(f"/api/wage-comparisons/payees/{y['id']}/bank", json=dict(beneficiary=own)))
+        raw = self.acct.get(f"/api/wage-comparisons/{cid}/bank-sheet?paid_from=YES BANK&remark=FE WAGES")
+        self.assertEqual(raw.status_code, 200, raw.text)
+        grid = [[c.value for c in row] for row in load_workbook(io.BytesIO(raw.content)).active.iter_rows()]
+        head = next(r for r in grid if r and r[0] == "Sr. No")
+        rows_ = [dict(zip(head, r)) for r in grid if r and isinstance(r[0], int)]
+        self.assertEqual(len(rows_), 2, "One row per worker")
+        first, second = rows_
+        self.assertEqual((first["PC NAME"], first["H&M"], first["S&L"], first["RATE"], first["IN A/C"], first["PERIOD"]), ("Vaibhav Sir", 400, 19, 8, 3352, "8.6.26 to 14.6.26"))
+        self.assertIsNone(second["H&M"], "Team plates are shown once")
+        self.assertEqual((second["WORKING STAFF NAME"], second["BANK HOLDER NAME"], second["ACCOUNT NUMBER"], second["BANK"]),
+                         ("Shalini Kadam", "Santosh Kadam", "510000000530990", "SARASWAT CO-OPERATIVE BANK"))
+        self.assertEqual(second["PARTICULARS"], "FE WAGES FROM 8.6.26 to 14.6.26 (419@8) FOR SHALINI KADAM")
+        self.assertEqual((second["PAID FROM (BANK/GPAY)"], second["REMARK"]), ("YES BANK", "FE WAGES"))
+        flat = [c for r in grid for c in r]
+        self.assertIn("Total plates: 419", flat)
+        week = self.acct.get("/api/bank-sheets?start=2026-06-08&end=2026-06-14")
+        self.assertEqual(week.status_code, 200, week.text)
+        self.assertIn("Shalini Kadam", [c.value for row in load_workbook(io.BytesIO(week.content)).active.iter_rows() for c in row])
+        self.assertEqual(self.acct.get("/api/bank-sheets?start=2030-01-01&end=2030-01-07").status_code, 400)
+        self.assertNotEqual(self.field.get("/api/bank-sheets?start=2026-06-08&end=2026-06-14").status_code, 200, "Finance only")
+
+    def _approved_with_bank(self, label, payees, start, end):
+        body = self.manual([self.team(label, (10, 0, 0, 0, 0), [dict(name=n, rate="5") for n in payees])], period_from=start, period_to=end)
+        cid = self.ok(self.acct.post("/api/wage-comparisons", json=body))["id"]
+        v = lambda: self.acct.get(f"/api/wage-comparisons/{cid}").json()["version"]
+        self.ok(self.acct.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Submit", version=v())))
+        self.ok(self.sig.post(f"/api/wage-comparisons/{cid}/action", json=dict(action="Approve", version=v())))
+        ys = self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()
+        for n, y in enumerate(ys):
+            bid = self.ok(self.acct.post("/api/bank-details", json=dict(bank="Pay Bank", name=y["name"], account_no=f"4{cid:04d}{n:04d}", ifsc="UTIB0000100")))["id"]
+            self.ok(self.acct.post(f"/api/wage-comparisons/payees/{y['id']}/bank", json=dict(beneficiary=bid)))
+        return cid, self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()
+
+    def test_mark_paid_bulk_reverse_and_list(self):
+        cid, ys = self._approved_with_bank("Pay Team", ["Pay One", "Pay Two"], "2026-05-04", "2026-05-10")
+        a, b = ys
+        self.assertNotEqual(self.field.post("/api/wage-payments", json=dict(paid_on="2026-05-12", items=[dict(payee=a["id"], utr="UTR0001")])).status_code, 200, "Finance only")
+        self.assertEqual(self.acct.post("/api/wage-payments", json=dict(paid_on="2099-01-01", items=[dict(payee=a["id"], utr="UTR0001")])).status_code, 400, "No future dates")
+        r = self.ok(self.acct.post("/api/wage-payments", json=dict(paid_on="2026-05-12", paid_from="YES BANK", items=[dict(payee=a["id"], utr="BULK123"), dict(payee=b["id"], utr="BULK123")])))
+        self.assertEqual((r["count"], r["total"]), (2, "100"), "One bulk transfer may cover several payees")
+        self.assertEqual(self.acct.post("/api/wage-payments", json=dict(paid_on="2026-05-12", items=[dict(payee=a["id"], utr="NEW999")])).status_code, 400, "Paid once")
+        status = self.acct.get("/api/wage-payments/status").json()[str(cid)]
+        self.assertEqual((status["state"], status["paid"]), ("Paid", 2))
+        paid = self.acct.get(f"/api/wage-comparisons/{cid}/payees").json()
+        self.assertEqual({x["utr"] for x in paid}, {"BULK123"})
+        listed = self.acct.get("/api/wage-payments?search=BULK123").json()
+        self.assertEqual((listed["count"], listed["total"]), (2, "100"))
+        wid = listed["items"][0]["id"]
+        self.assertEqual(self.acct.post(f"/api/wage-payments/{wid}/reverse", json=dict(reason="")).status_code, 400, "Reason required")
+        self.ok(self.acct.post(f"/api/wage-payments/{wid}/reverse", json=dict(reason="Returned by bank")))
+        self.assertEqual(self.acct.get("/api/wage-payments/status").json()[str(cid)]["state"], "Part paid")
+        self.assertEqual(self.acct.get("/api/wage-payments?search=BULK123").json()["count"], 1)
+        self.assertEqual(self.acct.get("/api/wage-payments?search=BULK123&reversed=1").json()["items"][0]["reverse_reason"] in ("Returned by bank", ""), True)
+        cid2, ys2 = self._approved_with_bank("Other Team", ["Other One"], "2026-05-04", "2026-05-10")
+        self.assertEqual(self.acct.post("/api/wage-payments", json=dict(paid_on="2026-05-13", items=[dict(payee=ys2[0]["id"], utr="BULK123")])).status_code, 400, "UTR from another transfer is refused")
+        raw = self.acct.get("/api/wage-payments/xlsx?search=Pay")
+        self.assertEqual(raw.status_code, 200)
+
+    def test_upload_filled_sheet_marks_rows_paid(self):
+        cid, ys = self._approved_with_bank("Upload Team", ["Up One", "Up Two"], "2026-04-06", "2026-04-12")
+        raw = self.acct.get("/api/bank-sheets?start=2026-04-06&end=2026-04-12")
+        self.assertEqual(raw.status_code, 200, raw.text)
+        book = load_workbook(io.BytesIO(raw.content))
+        sheet = book.active
+        head = None
+        for row in sheet.iter_rows():
+            values = [c.value for c in row]
+            if values and values[0] == "Sr. No":
+                head = values
+                continue
+            if head and isinstance(values[0], int):
+                rec = dict(zip(head, row))
+                if rec["WORKING STAFF NAME"].value == "Up One":
+                    rec["UTR / REFERENCE"].value = "UPL0001"
+                    rec["PAID ON"].value = "14.4.26"
+        out = io.BytesIO(); book.save(out)
+        doc = self.upload("filled.xlsx", out.getvalue(), self.acct)
+        preview = self.ok(self.acct.post("/api/wage-payments/import", json=dict(document=doc)))
+        self.assertEqual([x["name"] for x in preview["ready"]], ["Up One"])
+        self.assertEqual(preview["ready"][0]["paid_on"], "2026-04-14")
+        done = self.ok(self.acct.post("/api/wage-payments/import", json=dict(document=doc, commit=True)))
+        self.assertEqual(done["count"], 1)
+        again = self.ok(self.acct.post("/api/wage-payments/import", json=dict(document=doc)))
+        self.assertEqual((again["ready"], again["skipped"][0]["reason"]), ([], "Already marked paid."))
+        unpaid = load_workbook(io.BytesIO(self.acct.get("/api/bank-sheets?start=2026-04-06&end=2026-04-12").content)).active
+        names = [c.value for row in unpaid.iter_rows() for c in row]
+        self.assertIn("Up Two", names)
+        self.assertNotIn("Up One", names, "The weekly sheet lists unpaid rows by default")
+
+    def test_employee_picker_lists_known_employees(self):
+        with connect() as db:
+            db.execute("INSERT OR IGNORE INTO scanify_ulb(app_id,name,first_seen,last_seen,created,modified) VALUES('9901','Picker Nagar Parishad','x','x','x','x')")
+            db.execute("INSERT OR IGNORE INTO scanify_employee(app_id,qr_emp_id,name,first_seen,last_seen,created,modified) VALUES('9901',4411,'Picker Employee','x','x','x','x')")
+            db.commit()
+        found = self.ok(self.acct.get("/api/bank-details/employees?source=Scanify&search=picker"))
+        self.assertIn(dict(name="Picker Employee", code="4411", ulb="Picker Nagar Parishad", source="Scanify", has_bank=False), found["employees"])
+        self.assertEqual(self.ok(self.acct.get("/api/bank-details/employees?source=FE&search=picker"))["employees"], [], "Filtered by source")
+        self.assertEqual(self.ok(self.acct.get("/api/bank-details/employees?ulb=Other ULB&search=picker"))["employees"], [], "Filtered by ULB")
+        self.assertNotEqual(self.field.get("/api/bank-details/employees").status_code, 200, "Finance only")
 
 class ExpensePolicies(Base):
     @classmethod
@@ -813,7 +1022,7 @@ class Migration(Base):
         import sqlite3
         import database
         from pathlib import Path
-        legacy = tempfile.TemporaryDirectory(prefix="fieldledger-legacy-")
+        legacy = tempfile.TemporaryDirectory(prefix="fieldledger-legacy-", ignore_cleanup_errors=True)
         path = Path(legacy.name) / "accounts.sqlite3"
         con = sqlite3.connect(path)
         con.executescript(database.SCHEMA)

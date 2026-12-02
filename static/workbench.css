@@ -121,3 +121,14 @@ label.check{display:flex;align-items:center;gap:8px;font-size:.88rem}
 .rosterActions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .rosterNotice{background:#e6f4f2;border:1px solid #b5ded8;border-radius:8px;padding:8px 12px;color:#0f4f4a;font-size:.88rem}
 .rosterIntro{display:flex;gap:12px;align-items:flex-start;margin-bottom:12px}
+
+/* Wage payments */
+.paybar{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start;padding:12px 14px;margin:8px 0 12px;border:1px solid #cfe3d6;background:#f3faf5;border-radius:10px}
+.paybar .field{min-width:150px;margin:0}
+.paybar-sum{display:flex;flex-direction:column;min-width:170px;margin-right:auto;padding-top:4px}
+.paybar-sum small{color:#5b6b63}
+.paidchip{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 6px}
+.paidchip .pill{display:inline-flex;align-items:center;gap:3px}
+.paidchip small{color:#46554d}
+input.utr{width:150px;font-family:ui-monospace,Consolas,monospace;text-transform:uppercase}
+tr.rowpaid td{background:#f6fbf7}

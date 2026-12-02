@@ -115,6 +115,8 @@ def init():
         db.executescript(POLICY_SCHEMA)
         from intake_review import SCHEMA as REVIEW_SCHEMA
         db.executescript(REVIEW_SCHEMA)
+        from bank_details import migrate as bank_migrate
+        bank_migrate(db)
         db.execute("PRAGMA user_version=8")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)
