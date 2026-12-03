@@ -16,3 +16,7 @@ secrets/
 .uv-cache/
 .publish-checkout/
 wage-test-samples/
+screenshots-accountant-review/
+
+# Shared test-data snapshot (restored by "Restore data snapshot.cmd")
+!data-snapshot/accounts.sqlite3

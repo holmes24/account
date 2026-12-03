@@ -1,32 +1,55 @@
 import React,{useState} from 'react';
 import {Download,FileText} from 'lucide-react';
 import {api,Modal} from './lib';
+import {PolicyEditor,BLANK,describePolicy} from './policy-editor';
 import {DataTable,Pill,useLoad,Section,Note,ErrorText,Busy,Reload,L,ddmmyyyy,inr,stamp} from './workbench';
 
 // ---------------- Rate master ----------------
+const RULE_STATUS:any={'Pending confirmation':['Awaiting approval','amber'],Confirmed:['In use','good'],Retired:['No longer used','grey'],Rejected:['Rejected','red']};
+const RuleStatus=({s}:any)=>{const [t,c]=RULE_STATUS[s]||[s,'grey'];return <span className={'pill '+c}>{t}</span>};
 export function RateMaster({user}:any){
- const [data,err,load]=useLoad<any>('policies');const [open,O]=useState<any>(null),[form,F]=useState<any>({code:'petrol_per_km',params:'{"rate": ""}',source_note:'',effective_from:''});
+ const [data,err,load]=useLoad<any>('policies');const [open,O]=useState<any>(null),[adding,A]=useState(false);
  const sign=user?.role==='Signatory';
  if(err)return <ErrorText e={err}/>;if(!data)return <p className="muted">Loading…</p>;
- const describe=(p:any)=>{const x=p.params;switch(p.code){case 'petrol_per_km':case 'car_per_km':return `₹${x.rate} per verified km`;case 'auto_band_chart':return `${x.bands.length} bands, ₹${x.bands[0].amount}–₹${x.bands[x.bands.length-1].amount}, up to ${x.bands[x.bands.length-1].max} km`;case 'water_bottle':return `₹${x.rate} × ${x.per_day} per day`;case 'water_can':return `₹${x.min_rate}–₹${x.max_rate} per can`;case 'room_accessory':return `${x.items.length} items`;case 'fooding_daily_rate':return 'Daily: ₹'+x.rates.join(', ₹');case 'weekly_meal_rates':return `B ₹${x.breakfast} · L ₹${x.lunch} · D ₹${x.dinner}`;default:return JSON.stringify(x)}};
- return <div className="wb-grid"><Section title="Rate and policy master" sub="Policies from the supplied SOP and charts are loaded as Pending confirmation. A Signatory confirms each with an effective date before it is used. Older policies stay on record for earlier dates."
-  actions={<><Busy cls="soft" label="Load reference policies from supplied documents" run={async()=>{await api('policies',{load_reference:true});load()}}/><Reload load={load}/></>}>
-  <DataTable rows={data.policies} onRow={r=>O(r)} cols={[{key:'label',label:'Policy'},{key:'params',label:'Rule',render:describe},{key:'effective_from',label:'Effective from',date:true},{key:'effective_to',label:'Until',date:true},{key:'status',label:'Status',render:r=><><Pill v={r.status}/>{r.requires_authorization?<small className="block warn">needs special authorization per case</small>:null}</>},{key:'source_note',label:'Source'},{key:'confirmed_name',label:'Decided by'}]}/>
-  <Note>Rate cards under Workspace setup → Rate cards remain available for other categories. Expense verification uses these confirmed policies.</Note>
+ const loadSamples=<Busy label="Load the sample rules" run={async()=>{await api('policies',{load_reference:true});load()}}/>;
+ return <div className="wb-grid"><Section title="Expense rules" sub="These rules check every claim: the auto distance chart, petrol per km, room accessories, water and fooding rates. A rule is used from its start date once a Signatory approves it. When values change, the old version stays on record for earlier dates."
+  actions={<>{data.policies.length>0&&<Busy cls="soft" label="Add missing sample rules" run={async()=>{await api('policies',{load_reference:true});load()}}/>}<button className="primary" onClick={()=>A(true)}>Add a rule</button></>}>
+  {data.policies.length?<DataTable rows={data.policies} onRow={r=>O(r)} cols={[{key:'label',label:'Rule'},{key:'params',label:'Values',render:describePolicy},{key:'effective_from',label:'Starts',date:true},{key:'effective_to',label:'Ends',date:true},{key:'status',label:'Status',render:r=><><RuleStatus s={r.status}/>{r.requires_authorization?<small className="block warn">Needs special approval each time</small>:null}</>},{key:'confirmed_name',label:'Approved by'}]}/>
+   :<div className="empty"><strong>No expense rules yet</strong><p>Load the sample rules from your documents (auto chart from 1 Jan 2026, petrol ₹2.12 per km, room accessories list and others). You can change any value afterwards.</p>{loadSamples}</div>}
+  <Note>Click a rule to see or change its values. Rules awaiting approval are already used to flag supervisor expenses, marked as provisional; they never reduce a payment until approved.</Note>
  </Section>
- <Section title="Propose a new or revised policy"><div className="fields four"><L label="Type"><select value={form.code} onChange={e=>F({...form,code:e.target.value,params:{petrol_per_km:'{"rate": ""}',car_per_km:'{"rate": ""}',water_bottle:'{"rate": "", "per_day": 1}',water_can:'{"min_rate": "", "max_rate": ""}',fooding_daily_rate:'{"rates": [""]}',weekly_meal_rates:'{"breakfast": "", "lunch": "", "dinner": ""}',room_accessory:'{"items": [{"item": "", "max_rate": "", "max_units": 1}]}',auto_band_chart:'{"bands": [{"min": "0.00", "max": "1.50", "amount": ""}], "max_decimals": 2}'}[e.target.value]})}>{Object.entries(data.codes).map(([k,v]:any)=><option key={k} value={k}>{v}</option>)}</select></L>
-  <L label="Proposed effective from"><input type="date" value={form.effective_from} onChange={e=>F({...form,effective_from:e.target.value})}/></L>
-  <L label="Approved source (memo, chart, SOP section)" wide><input value={form.source_note} onChange={e=>F({...form,source_note:e.target.value})}/></L>
-  <L label="Parameters (amounts as text)" wide><textarea rows={3} value={form.params} onChange={e=>F({...form,params:e.target.value})}/></L></div>
-  <Busy label="Propose policy" run={async()=>{await api('policies',{...form,params:JSON.parse(form.params)});load()}}/></Section>
- {open&&<Modal title={open.label} sub={open.status} onClose={()=>O(null)} wide><div className="pad"><pre className="json">{JSON.stringify(open.params,null,2)}</pre><p className="muted">{open.source_note}</p>
-  {sign&&open.status==='Pending confirmation'&&<Decide p={open} done={()=>{O(null);load()}}/>}
-  {sign&&open.status==='Confirmed'&&<Decide p={open} retire done={()=>{O(null);load()}}/>}
-  {!sign&&<Note>Only a Signatory can confirm, reject or retire a policy.</Note>}</div></Modal>}
+ {open&&<RuleDialog p={open} sign={sign} close={()=>O(null)} done={()=>{O(null);load()}}/>}
+ {adding&&<NewRule codes={data.codes} close={()=>A(false)} done={()=>{A(false);load()}}/>}
  </div>
 }
-function Decide({p,retire=false,done}:any){const [d,D]=useState(retire?'':(p.effective_from||'')),[n,N]=useState('');return <div className="fields four"><L label={retire?'Last effective date':'Effective from'}><input type="date" value={d} onChange={e=>D(e.target.value)}/></L><L label="Approval reference / reason" wide><input value={n} onChange={e=>N(e.target.value)}/></L>
- <div className="row gap">{retire?<Busy label="Retire" run={async()=>{await api('policies/'+p.id,{decision:'Retire',effective_to:d,note:n});done()}}/>:<><Busy label="Confirm policy" run={async()=>{await api('policies/'+p.id,{decision:'Confirm',effective_from:d,note:n});done()}}/><Busy cls="soft" label="Reject" run={async()=>{await api('policies/'+p.id,{decision:'Reject',note:n});done()}}/></>}</div></div>}
+function RuleDialog({p,sign,close,done}:any){
+ const [edit,E]=useState(false),[vals,V]=useState<any>(p.params),[start,S]=useState(p.status==='Confirmed'?'':(p.effective_from||'')),[note,N]=useState('');
+ const pending=p.status==='Pending confirmation';
+ return <Modal title={p.label} sub={`${(RULE_STATUS[p.status]||[p.status])[0]}${p.effective_from?' · starts '+ddmmyyyy(p.effective_from):''}${p.effective_to?' · ends '+ddmmyyyy(p.effective_to):''}`} onClose={close} wide><div className="pad">
+  <PolicyEditor code={p.code} value={edit?vals:p.params} onChange={V} edit={edit}/>
+  <p className="muted small mt">Source: {p.source_note}</p>
+  {edit?<div className="pe-actions"><h3>{pending?'Save the corrected values':'Save as a new version'}</h3>
+   {!pending&&<p className="muted small">The values in use are not overwritten. The new values start on the date you choose, after a Signatory approves them; claims before that date keep the old values.</p>}
+   <div className="fields four"><L label={pending?'Starts on':'New values start on'}><input type="date" value={start} onChange={e=>S(e.target.value)}/></L><L label={pending?'Note (optional)':'Where do the new values come from?'} wide><input value={note} onChange={e=>N(e.target.value)} placeholder="e.g. Memo from HR dated 01/12/2026"/></L></div>
+   <div className="row gap"><Busy label={pending?'Save changes':'Save new version for approval'} run={async()=>{await api(`policies/${p.id}/edit`,{params:vals,effective_from:start||undefined,note});done()}}/><button className="soft" onClick={()=>{E(false);V(p.params)}}>Cancel</button></div></div>
+  :<>{['Pending confirmation','Confirmed'].includes(p.status)&&<div className="row gap mt"><button className="soft" onClick={()=>E(true)}>Change values</button></div>}
+   {sign&&pending&&<Decide p={p} done={done}/>}
+   {sign&&p.status==='Confirmed'&&<Decide p={p} retire done={done}/>}
+   {!sign&&pending&&<Note>A Signatory approves this rule before it is used for payments.</Note>}</>}
+ </div></Modal>
+}
+function NewRule({codes,close,done}:any){
+ const [code,C]=useState('petrol_per_km'),[vals,V]=useState<any>(BLANK.petrol_per_km),[start,S]=useState(''),[src,R]=useState('');
+ return <Modal title="Add a rule" sub="The new rule waits for a Signatory's approval before it is used for payments." onClose={close} wide><div className="pad">
+  <div className="fields four"><L label="Rule"><select value={code} onChange={e=>{C(e.target.value);V(BLANK[e.target.value])}}>{Object.entries(codes).map(([k,v]:any)=><option key={k} value={k}>{v}</option>)}</select></L>
+   <L label="Starts on"><input type="date" value={start} onChange={e=>S(e.target.value)}/></L>
+   <L label="Where does this come from?" wide><input value={src} onChange={e=>R(e.target.value)} placeholder="e.g. Work SOP section 4, or memo dated 01/12/2026"/></L></div>
+  <PolicyEditor code={code} value={vals} onChange={V} edit/>
+  <div className="row gap mt"><Busy label="Save rule for approval" run={async()=>{await api('policies',{code,params:vals,effective_from:start,source_note:src});done()}}/><button className="soft" onClick={close}>Cancel</button></div>
+ </div></Modal>
+}
+function Decide({p,retire=false,done}:any){const [d,D]=useState(retire?'':(p.effective_from||'')),[n,N]=useState('');return <div className="pe-actions"><h3>{retire?'Stop using this rule':'Signatory approval'}</h3><div className="fields four"><L label={retire?'Last day it applies':'Use from'}><input type="date" value={d} onChange={e=>D(e.target.value)}/></L><L label={retire?'Reason':'Approval note (memo no. or who approved)'} wide><input value={n} onChange={e=>N(e.target.value)}/></L></div>
+ <div className="row gap">{retire?<Busy cls="soft" label="Stop using from this date" run={async()=>{await api('policies/'+p.id,{decision:'Retire',effective_to:d,note:n});done()}}/>:<><Busy label="Approve and start using" run={async()=>{await api('policies/'+p.id,{decision:'Confirm',effective_from:d,note:n});done()}}/><Busy cls="soft" label="Reject" run={async()=>{await api('policies/'+p.id,{decision:'Reject',note:n});done()}}/></>}</div></div>}
 
 // ---------------- Audit log ----------------
 export function AuditLog(){

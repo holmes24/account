@@ -128,3 +128,19 @@ A person links to a PCS and separately to one or more verified beneficiaries. A 
 
 This install is intended for a local Accounts pilot. Shared field access needs an authenticated HTTPS deployment and a backup owner. Direct provider delivery and site-specific SOP exceptions require validation with the organization's own accounts and approved policies.
 
+
+## Moving to another computer (with the current data)
+
+The repository carries a copy of the working data in `data-snapshot/`: logins, ULBs, PCs,
+field supervisors, rate master, wage and expense sheets and uploaded files. Active sign-ins
+and the Scanify connection key are not included.
+
+1. Clone or download this repository.
+2. Set up Python and `.venv` as described above (`pip install -r requirements.txt`).
+3. Double-click **Restore data snapshot.cmd**. It copies the snapshot into `data\`
+   (it refuses if `data\accounts.sqlite3` already exists, so nothing is overwritten).
+4. Double-click **Start FieldLedger.cmd** and open http://127.0.0.1:8784.
+5. Sign in with your usual login, then enter the Scanify key again under Integrations.
+
+To refresh the snapshot from the live data, stop the server and copy `data\accounts.sqlite3`
+and `data\files` into `data-snapshot\`.
