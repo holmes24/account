@@ -340,6 +340,11 @@ def build_router(user):
         with transaction() as db:
             return ss.cancel_advance(db, u, aid, p)
 
+    @r.post("/supervisor-expenses/advances/{aid}/return")
+    def fs_return_advance(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.recover_advance(db, u, aid, p)
+
     @r.post("/supervisor-expenses/adjustments/{jid}/remove")
     def fs_remove_adjustment(jid: int, p: dict, u=Depends(user)):
         with transaction() as db:
