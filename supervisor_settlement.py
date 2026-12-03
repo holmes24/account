@@ -1,0 +1,245 @@
+"""Settlement of a field supervisor's expense sheet, the way the accountant works it out on paper.
+
+    Total expense                       5,872.31
+    Less deductions (red cuts on lines)  - 418.00   -> passed 5,454.31
+    Less advance given (19/08)          - 2,000.00
+    Less paid by company QR (21/08)     - 3,000.00
+    Net payable                            454.31
+    Payable, say Rs.                       454       (rounded to the nearest rupee)
+
+Deductions are the accountant's own cuts on each amount (``details.cuts`` on a line). The Rate master
+only suggests a cut; it never changes the payable by itself.
+
+Advances given to a supervisor are kept in a small register (fs_advance). Adjusting one against a sheet
+records how much of it this sheet uses (fs_adjust), so the rest stays outstanding for the next sheet.
+A company QR payment made directly (for example the hotel paid by QR) is entered on the sheet the same way.
+Lines whose "who paid" is the company QR are also counted as paid by company.
+
+The last paid expense of the supervisor (date, amount, period) is shown on every sheet, from the payments
+recorded here, or typed in from the paper file while older payments are not in the app.
+"""
+import json
+from decimal import Decimal, ROUND_HALF_UP
+
+from database import amount, audit, clean, day, fmt, insert, now, one, require, rows
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS fs_advance(id INTEGER PRIMARY KEY, supervisor INTEGER NOT NULL REFERENCES fs_supervisor, date TEXT NOT NULL,
+  amount TEXT NOT NULL, paid_from TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+  author INTEGER REFERENCES person, created TEXT NOT NULL, cancelled TEXT, cancel_reason TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS ix_fs_advance_sup ON fs_advance(supervisor);
+CREATE TABLE IF NOT EXISTS fs_adjust(id INTEGER PRIMARY KEY, sheet INTEGER NOT NULL REFERENCES fs_expense_sheet, kind TEXT NOT NULL,
+  advance INTEGER REFERENCES fs_advance, date TEXT NOT NULL, amount TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '', author INTEGER REFERENCES person, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_fs_adjust_sheet ON fs_adjust(sheet);
+CREATE INDEX IF NOT EXISTS ix_fs_adjust_adv ON fs_adjust(advance);
+"""
+KINDS = {"advance": "Advance adjusted", "qr": "Paid by company QR"}
+
+
+def migrate(db):
+    db.executescript(SCHEMA)
+    if "last_paid" not in {r["name"] for r in db.execute("PRAGMA table_info(fs_expense_sheet)")}:
+        db.execute("ALTER TABLE fs_expense_sheet ADD COLUMN last_paid TEXT NOT NULL DEFAULT ''")
+
+
+def _d(x):
+    return Decimal(str(x or "0"))
+
+
+def _ddmm(d):
+    return f"{d[8:10]}/{d[5:7]}/{d[:4]}" if d and len(d) >= 10 else (d or "")
+
+
+def _inr(n):
+    import supervisor_expenses as se
+    return "₹" + se._inr(_d(n))
+
+
+def say(n):
+    """Rupees to pay, rounded to the nearest whole rupee (half a rupee rounds up)."""
+    return _d(n).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+
+
+# ---------------- Advances register ----------------
+
+def _advance_used(db, aid, exclude_adjust=None):
+    r = db.execute("SELECT amount FROM fs_adjust WHERE advance=? AND id!=?", (aid, exclude_adjust or 0)).fetchall()
+    return sum((_d(x["amount"]) for x in r), Decimal(0))
+
+
+def advances(db, u, supervisor=None, open_only=False):
+    import supervisor_expenses as se
+    se.reader(u)
+    sql = ("SELECT a.*,s.name supervisor_name,s.code supervisor_code,s.ulb,coalesce(p.name,'') pc_name,coalesce(w.name,'') author_name "
+           "FROM fs_advance a JOIN fs_supervisor s ON s.id=a.supervisor LEFT JOIN fs_pc p ON p.id=s.pc LEFT JOIN person w ON w.id=a.author")
+    args = ()
+    if supervisor:
+        sql += " WHERE a.supervisor=?"
+        args = (int(supervisor),)
+    out = []
+    for a in rows(db, sql + " ORDER BY a.date DESC,a.id DESC", args):
+        used = _advance_used(db, a["id"])
+        a["adjusted"] = fmt(used)
+        a["outstanding"] = fmt(Decimal(0) if a["cancelled"] else _d(a["amount"]) - used)
+        a["against"] = rows(db, "SELECT j.sheet,j.amount,e.period_start,e.period_end FROM fs_adjust j JOIN fs_expense_sheet e ON e.id=j.sheet "
+                                "WHERE j.advance=? ORDER BY j.id", (a["id"],))
+        if open_only and (a["cancelled"] or _d(a["outstanding"]) <= 0):
+            continue
+        out.append(a)
+    return out
+
+
+def add_advance(db, u, p):
+    import supervisor_expenses as se
+    se.writer(u)
+    sup = one(db, "SELECT id,code,name FROM fs_supervisor WHERE id=?", (int(p.get("supervisor") or 0),))
+    when = day(p.get("date") or "")
+    amt = amount(str(p.get("amount") or "").replace(",", "").replace("₹", "").strip() or "0", positive=True)
+    reference = clean(p.get("reference"), 100)
+    aid = insert(db, "fs_advance", supervisor=sup["id"], date=when, amount=fmt(amt), paid_from=clean(p.get("paid_from"), 60),
+                 reference=reference, note=clean(p.get("note"), 500), author=u["id"], created=now())
+    audit(db, u["id"], "Recorded advance given to field supervisor", "fs_advance", aid,
+          f"{sup['code']} {sup['name']} · {_inr(amt)} on {_ddmm(when)}" + (f" · ref {reference}" if reference else ""))
+    return dict(id=aid)
+
+
+def cancel_advance(db, u, aid, p):
+    import supervisor_expenses as se
+    se.writer(u)
+    a = one(db, "SELECT * FROM fs_advance WHERE id=?", (aid,))
+    require(not a["cancelled"], "This advance is already cancelled.")
+    require(not db.execute("SELECT 1 FROM fs_adjust WHERE advance=?", (aid,)).fetchone(),
+            "This advance is already adjusted on an expense sheet. Remove it from that sheet first.")
+    reason = clean(p.get("reason"), 500)
+    require(len(reason) >= 3, "Give the reason for cancelling this advance (for example, entered twice).")
+    db.execute("UPDATE fs_advance SET cancelled=?,cancel_reason=? WHERE id=?", (now(), reason, aid))
+    audit(db, u["id"], "Cancelled advance entry", "fs_advance", aid, f"{_inr(a['amount'])} on {_ddmm(a['date'])}: {reason}")
+    return dict(id=aid)
+
+
+# ---------------- Settlement of one sheet ----------------
+
+def last_paid(db, s):
+    """The supervisor's last expense payment before this sheet: from payments recorded here, else as typed in."""
+    r = db.execute("SELECT e.id,e.period_start,e.period_end,max(w.paid_on) paid_on FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet "
+                   "WHERE e.supervisor=? AND e.id!=? AND w.reversed IS NULL GROUP BY e.id ORDER BY paid_on DESC,e.period_end DESC LIMIT 1",
+                   (s["supervisor"], s["id"])).fetchone()
+    if r:
+        paid = db.execute("SELECT amount FROM fs_payment WHERE sheet=? AND reversed IS NULL", (r["id"],)).fetchall()
+        return dict(source="app", date=r["paid_on"], amount=fmt(sum((_d(x["amount"]) for x in paid), Decimal(0))),
+                    period_start=r["period_start"], period_end=r["period_end"], sheet=r["id"])
+    typed = json.loads(s.get("last_paid") or "{}") if s.get("last_paid") else {}
+    return dict(typed, source="typed") if typed else None
+
+
+def _notes_on_last(s, last):
+    if not last or not last.get("period_end"):
+        return []
+    if s["period_start"] <= last["period_end"]:
+        return [f"This sheet starts on {_ddmm(s['period_start'])}, before the last paid period ended ({_ddmm(last['period_end'])}). "
+                "Check that these days were not paid already."]
+    return []
+
+
+def figures(db, s, checks, light=False):
+    """The paper settlement for one sheet. s needs id, supervisor, period, lines (with details) and total."""
+    import supervisor_expenses as se
+    claimed = _d(s["total"])
+    cut_lines = []
+    cuts = Decimal(0)
+    for x in s["lines"]:
+        c = (x.get("details") or {}).get("cuts") or {}
+        if not c or se.company_paid(x["payment_mode"]):
+            continue
+        n = sum((_d(v) for v in c.values()), Decimal(0))
+        cuts += n
+        cut_lines.append(dict(line=x["id"], date=x["date"], description=x["description"], cuts=c, total=fmt(n),
+                              reason=(x.get("details") or {}).get("cut_reason") or ""))
+    adj = rows(db, "SELECT j.*,a.date advance_date,a.reference advance_ref,coalesce(p.name,'') author_name FROM fs_adjust j "
+                   "LEFT JOIN fs_advance a ON a.id=j.advance LEFT JOIN person p ON p.id=j.author WHERE j.sheet=? ORDER BY j.kind,j.date,j.id", (s["id"],))
+    adv = sum((_d(x["amount"]) for x in adj if x["kind"] == "advance"), Decimal(0))
+    qr_entered = sum((_d(x["amount"]) for x in adj if x["kind"] == "qr"), Decimal(0))
+    qr_lines = _d(checks.get("company_paid"))
+    passed = claimed - cuts
+    net = passed - adv - qr_entered - qr_lines
+    pay = say(net) if net > 0 else Decimal(0)
+    last = None if light else last_paid(db, s)
+    open_adv = [] if light else advances(db, dict(role="Accounts"), s["supervisor"], open_only=True)
+    return dict(claimed=fmt(claimed), deductions=fmt(cuts), cut_lines=cut_lines, passed=fmt(passed), advance=fmt(adv),
+                qr_lines=fmt(qr_lines), qr_entered=fmt(qr_entered), company_qr=fmt(qr_lines + qr_entered), adjustments=adj,
+                net=fmt(net), round_off=fmt(pay - net) if net > 0 else "0", payable=fmt(pay), excess=fmt(-net) if net < 0 else "0",
+                last_paid=last, last_notes=_notes_on_last(s, last), open_advances=open_adv,
+                open_advance_total=fmt(sum((_d(a["outstanding"]) for a in open_adv), Decimal(0))))
+
+
+def _sheet_for_change(db, u, sheet_id, p):
+    import supervisor_expenses as se
+    se.writer(u)
+    s = se._sheet_row(db, sheet_id)
+    if p.get("version") is not None:
+        require(int(p["version"]) == s["version"], "This sheet changed since you opened it. Reload and try again.")
+    se.unlocked(s)
+    return s
+
+
+def _bump_history(db, u, sheet_id, event, detail):
+    import supervisor_expenses as se
+    db.execute("UPDATE fs_expense_sheet SET version=version+1,modified=? WHERE id=?", (now(), sheet_id))
+    version = one(db, "SELECT version FROM fs_expense_sheet WHERE id=?", (sheet_id,))["version"]
+    se._history(db, u, sheet_id, version, event, detail)
+    return dict(id=sheet_id, version=version)
+
+
+def add_adjustment(db, u, sheet_id, p):
+    """Adjust an advance against this sheet, or enter a company QR payment made directly."""
+    import supervisor_expenses as se
+    s = _sheet_for_change(db, u, sheet_id, p)
+    kind = clean(p.get("kind"), 10)
+    require(kind in KINDS, "Choose an advance to adjust or a company QR payment.")
+    detail = se.detail(db, u, sheet_id)
+    room = _d(detail["settlement"]["net"])
+    raw = str(p.get("amount") or "").replace(",", "").replace("₹", "").strip()
+    if kind == "advance":
+        a = one(db, "SELECT * FROM fs_advance WHERE id=?", (int(p.get("advance") or 0),))
+        require(a["supervisor"] == s["supervisor"], "That advance was given to another supervisor.")
+        require(not a["cancelled"], "That advance entry is cancelled.")
+        left = _d(a["amount"]) - _advance_used(db, a["id"])
+        require(left > 0, f"The advance of {_inr(a['amount'])} given on {_ddmm(a['date'])} is already fully adjusted.")
+        amt = amount(raw, positive=True) if raw else min(left, max(room, Decimal(0)))
+        require(amt > 0, "Nothing is left on this sheet to adjust the advance against.")
+        require(amt <= left, f"Only {_inr(left)} of that advance is still to adjust.")
+        when, ref, label = a["date"], a["reference"], f"Advance of {_ddmm(a['date'])}"
+        aid = a["id"]
+    else:
+        amt = amount(raw or "0", positive=True)
+        when, ref, aid = day(p.get("date") or ""), clean(p.get("reference"), 100), None
+        label = f"Company QR payment of {_ddmm(when)}"
+    require(amt <= room, f"{_inr(amt)} is more than the {_inr(room)} left on this sheet after deductions and earlier adjustments.")
+    jid = insert(db, "fs_adjust", sheet=sheet_id, kind=kind, advance=aid, date=when, amount=fmt(amt), reference=ref,
+                 note=clean(p.get("note"), 300), author=u["id"], created=now())
+    out = _bump_history(db, u, sheet_id, KINDS[kind], f"{label}: {_inr(amt)} taken off" + (f" (ref {ref})" if ref else ""))
+    out["adjustment"] = jid
+    return out
+
+
+def remove_adjustment(db, u, jid, p):
+    j = one(db, "SELECT * FROM fs_adjust WHERE id=?", (jid,))
+    _sheet_for_change(db, u, j["sheet"], p)
+    db.execute("DELETE FROM fs_adjust WHERE id=?", (jid,))
+    return _bump_history(db, u, j["sheet"], f"{KINDS[j['kind']]} removed", f"{_inr(j['amount'])} of {_ddmm(j['date'])} put back")
+
+
+def set_last_paid(db, u, sheet_id, p):
+    """Type in the last paid expense from the paper file, for supervisors whose earlier payments are not in the app."""
+    _sheet_for_change(db, u, sheet_id, p)
+    if not p.get("date") and not p.get("amount"):
+        db.execute("UPDATE fs_expense_sheet SET last_paid='' WHERE id=?", (sheet_id,))
+        return _bump_history(db, u, sheet_id, "Last paid expense cleared", "")
+    rec = dict(date=day(p.get("date") or ""), amount=fmt(amount(str(p.get("amount") or "").replace(",", "").strip() or "0", positive=True)))
+    if p.get("period_start") or p.get("period_end"):
+        rec["period_start"], rec["period_end"] = day(p.get("period_start") or ""), day(p.get("period_end") or "")
+        require(rec["period_start"] <= rec["period_end"], "The last paid period must start on or before it ends.")
+    db.execute("UPDATE fs_expense_sheet SET last_paid=? WHERE id=?", (json.dumps(rec), sheet_id))
+    return _bump_history(db, u, sheet_id, "Last paid expense noted",
+                         f"Paid {_ddmm(rec['date'])}, {_inr(rec['amount'])}" + (f", for {_ddmm(rec['period_start'])} to {_ddmm(rec['period_end'])}" if rec.get("period_start") else ""))

@@ -155,3 +155,13 @@ input[list]::-webkit-calendar-picker-indicator{display:none!important}
 .fs-bankfixed{display:block;padding:8px 0;font-weight:600}
 .fs-next{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:10px 14px;margin:6px 0 10px;border:1px solid #bfe6cf;background:#eef9f2;border-radius:10px;color:#14532d}
 .fs-next small{display:block;color:#2f5d43;margin-top:2px}
+/* Supervisor sheet settlement (paper-style foot of the sheet) */
+.fs-settle{margin:0 0 12px}.fs-settle-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:22px}
+@media (max-width:900px){.fs-settle-grid{grid-template-columns:1fr}}
+.fs-calc{width:100%;max-width:520px;border-collapse:collapse;font-size:.92rem}.fs-calc td{padding:5px 6px;border-bottom:1px dashed #e2e9df}.fs-calc td.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.fs-calc td small{color:#7a877e}.fs-calc .neg{color:#b42318}.fs-calc tr.sub td{font-weight:600;border-bottom:1px solid #9fb3a5}
+.fs-calc tr.fs-say td{background:#173c30;color:#f3f8ed;font-weight:700;font-size:1.05rem;border:0}.fs-calc tr.fs-say td:first-child{border-radius:8px 0 0 8px}.fs-calc tr.fs-say td:last-child{border-radius:0 8px 8px 0}
+.fs-side h4{margin:0 0 4px;font-size:.85rem;color:#3d5144}.fs-side p{margin:0 0 6px}.fs-adv{margin:0 0 6px 16px;padding:0;font-size:.88rem}
+.fs-inline{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.fs-inline.col{flex-direction:column;align-items:stretch;margin-top:6px}
+.fs-red{display:block;color:#b42318;font-size:.75rem}.fs-cut span{color:#b42318}.fs-cut input{border-color:#f1b5ae}
+.fs-cutcell{min-width:150px}.fs-cutcell b{color:#b42318;display:block}.fs-cutcell input{width:100%;font-size:12px;padding:3px 6px;margin-top:3px}

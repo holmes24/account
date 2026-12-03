@@ -322,6 +322,39 @@ def build_router(user):
         with transaction() as db:
             return se.recompare(db, u, uid)
 
+    # ---- Settlement: advances register, advance / company QR adjustments, last paid expense ----
+    import supervisor_settlement as ss
+
+    @r.get("/supervisor-expenses/advances")
+    def fs_advances(supervisor: int = 0, open: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": ss.advances(db, u, supervisor or None, open == "1")}
+
+    @r.post("/supervisor-expenses/advances")
+    def fs_new_advance(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.add_advance(db, u, p)
+
+    @r.post("/supervisor-expenses/advances/{aid}/cancel")
+    def fs_cancel_advance(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.cancel_advance(db, u, aid, p)
+
+    @r.post("/supervisor-expenses/adjustments/{jid}/remove")
+    def fs_remove_adjustment(jid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.remove_adjustment(db, u, jid, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/adjust")
+    def fs_adjust(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.add_adjustment(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/last-paid")
+    def fs_last_paid(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.set_last_paid(db, u, sheet_id, p)
+
     @r.post("/supervisor-expenses/uploads/{uid}/settle")
     def fs_upload_settle(uid: int, p: dict, u=Depends(user)):
         with transaction() as db:

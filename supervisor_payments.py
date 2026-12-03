@@ -93,7 +93,8 @@ def state(s, paid):
     st = s.get("status") or "Draft"
     if st == "Approved":
         approved = _d(s.get("approved_amount"))
-        return "Paid" if paid >= approved and approved > 0 else "Part paid" if paid > 0 else "Unpaid"
+        # Approved at nothing to pay (the advance covered it all) needs no payment: it is settled.
+        return "Paid" if paid >= approved else "Part paid" if paid > 0 else "Unpaid"
     return {"Draft": "Draft", "Submitted": "Waiting for approval", "Rejected": "Rejected"}.get(st, st)
 
 
@@ -138,7 +139,10 @@ def _blockers(db, s):
                          (s["id"], s["supervisor"], s["period_start"], s["period_end"])).fetchone()[0]
     if open_up:
         out.append("The supervisor's uploaded sheet has not been compared and settled yet. Open the comparison and save the final sheet first.")
-    if _d((s.get("checks") or {}).get("payable_total")) <= 0:
+    st = s.get("settlement") or {}
+    if _d(st.get("excess")) > 0:
+        out.append(f"The advance and company QR amounts taken off are {_inr(st['excess'])} more than the passed amount. Reduce the advance adjusted.")
+    elif _d((s.get("checks") or {}).get("payable_total")) <= 0 and not st.get("adjustments"):
         out.append("Nothing is payable to the supervisor on this sheet.")
     return out
 
@@ -174,7 +178,7 @@ def action(db, u, sheet_id, p):
     elif act == "Approve":
         sign(u)
         require(st == "Submitted", "This sheet is not waiting for approval.")
-        require(payable > 0, "Nothing is payable on this sheet.")
+        require(payable > 0 or s.get("settlement", {}).get("adjustments"), "Nothing is payable on this sheet.")
         db.execute("UPDATE fs_expense_sheet SET status='Approved',approved_by=?,approved_at=?,approve_note=?,approved_amount=? WHERE id=?",
                    (u["id"], stamp, note, fmt(payable), sheet_id))
         event, detail = "Approved for payment", f"Approved {_inr(payable)}" + (f". {note}" if note else "")
@@ -385,10 +389,10 @@ def counts(db, u):
 # Bank payment sheet (one sheet, or every approved sheet in a week) and its upload after paying
 # ---------------------------------------------------------------------------
 
-HEAD = ["Sr. No", "PC NAME", "FIELD SUPERVISOR", "SUPERVISOR ID", "ULB", "EXPENSE PERIOD", "CLAIMED", "PAID BY COMPANY QR", "ABOVE RATE LIMITS",
+HEAD = ["Sr. No", "PC NAME", "FIELD SUPERVISOR", "SUPERVISOR ID", "ULB", "EXPENSE PERIOD", "CLAIMED", "DEDUCTIONS", "ADVANCE ADJUSTED", "PAID BY COMPANY QR",
         "APPROVED AMOUNT", "ALREADY PAID", "", "BANK HOLDER NAME", "RELATION", "ACCOUNT NUMBER", "IFSC CODE", "BANK", "AMOUNT",
         "PARTICULARS", "PAID FROM (BANK/GPAY)", "REMARK", "UTR / REFERENCE", "PAID ON", "PAYMENT STATUS", "SHEET ID"]
-WORK_COLUMNS = 11
+WORK_COLUMNS = 12
 
 
 def _rows(db, u, ids, unpaid_only):
@@ -403,7 +407,8 @@ def _rows(db, u, ids, unpaid_only):
         for_whom = "" if not holder or holder.casefold() == s["name"].casefold() else f" FOR {s['name'].upper()}"
         period = f"{_ddmm(s['period_start'])} to {_ddmm(s['period_end'])}"
         out.append(dict(id=i, pc=s["pc_name"] or "", name=s["name"], code=s["supervisor_code"], ulb=s["ulb"] or "", period=period,
-                        claimed=float(_d(s["total"])), qr=float(_d(s["checks"]["company_paid"])), over=float(_d(s["checks"]["over_limit"])),
+                        claimed=float(_d(s["total"])), qr=float(_d(s["settlement"]["company_qr"])), over=float(_d(s["settlement"]["deductions"])),
+                        adv=float(_d(s["settlement"]["advance"])),
                         approved=float(_d(x["approved_amount"])), already=float(x["paid"]), amount=float(x["balance"]),
                         holder=holder, relation=(db.execute("SELECT relation FROM beneficiary WHERE id=?", (x["beneficiary"],)).fetchone() or {"relation": ""})["relation"] if x["beneficiary"] else "",
                         account=x["account_no"] or "", ifsc=x["ifsc"] or "", bank=x["bank_name"] or "", missing=not x["account_no"],
@@ -442,29 +447,29 @@ def _write(title, subtitle, items, paid_from, remark):
         missing += 1 if r["missing"] else 0
         if r["approved_by"]:
             approvers.add(r["approved_by"])
-        sheet.append([n, safe(r["pc"]), safe(r["name"]), r["code"], safe(r["ulb"]), r["period"], r["claimed"], r["qr"] or None, r["over"] or None,
+        sheet.append([n, safe(r["pc"]), safe(r["name"]), r["code"], safe(r["ulb"]), r["period"], r["claimed"], r["over"] or None, r["adv"] or None, r["qr"] or None,
                       r["approved"], r["already"] or None, "", safe(r["holder"]) if not r["missing"] else "BANK DETAILS MISSING", r["relation"],
                       r["account"], r["ifsc"], safe(r["bank"]), r["amount"], safe(r["particulars"]), safe(paid_from), safe(remark),
                       "", "", r["state"], r["id"]])
         row = sheet.max_row
-        sheet.cell(row, 15).number_format = "@"
-        sheet.cell(row, 22).number_format = "@"
-        for col in (22, 23):
+        sheet.cell(row, 16).number_format = "@"
+        sheet.cell(row, 23).number_format = "@"
+        for col in (23, 24):
             sheet.cell(row, col).fill = yellow
         for col in range(1, len(HEAD) + 1):
             if HEAD[col - 1]:
                 sheet.cell(row, col).border = Border(top=thin, bottom=thin, left=thin, right=thin)
         if r["missing"]:
-            for col in (13, 15, 16, 17):
+            for col in (14, 16, 17, 18):
                 sheet.cell(row, col).fill = red
     sheet.append([])
-    sheet.append(["", "", f"Supervisors: {len(items)}" + (f" ({missing} missing bank details)" if missing else ""), "", "", "", "", "", "", "", "", "",
+    sheet.append(["", "", f"Supervisors: {len(items)}" + (f" ({missing} missing bank details)" if missing else ""), "", "", "", "", "", "", "", "", "", "",
                   "", "", "", "", "TOTAL", float(total)])
     for cell in sheet[sheet.max_row]:
         cell.font = Font(bold=True)
     sheet.append([])
     sheet.append(["", "", "Checked by: Account Dept.", "", "", "", "", "", "", "Approved by: " + ", ".join(sorted(approvers))])
-    widths = [6, 18, 24, 12, 18, 22, 10, 11, 11, 11, 10, 2, 26, 10, 20, 13, 24, 11, 40, 16, 14, 22, 11, 13, 9]
+    widths = [6, 18, 24, 12, 18, 22, 10, 11, 11, 11, 11, 10, 2, 26, 10, 20, 13, 24, 11, 40, 16, 14, 22, 11, 13, 9]
     for i, w in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(i)].width = w
     sheet.freeze_panes = sheet.cell(top + 1, 4)
