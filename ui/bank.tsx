@@ -4,18 +4,18 @@ import {api} from './lib';
 import {DataTable,useLoad,Section,Note,ErrorText,Busy,Reload,L,inr,stamp,ddmmyyyy} from './workbench';
 const today=()=>{const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')};
 const sumAmt=(xs:any[])=>xs.reduce((a,x)=>a+Number(x.amount||0),0);
-export function PaidChip({x,undo}:any){return <span className="paidchip"><span className="pill good"><CheckCircle2 size={12}/> Paid</span> <small>{ddmmyyyy(x.paid_on)} · UTR <b>{x.utr}</b>{x.paid_from?' · '+x.paid_from:''}</small>{undo&&<button className="textbtn small" onClick={undo} title="Undo this payment"><Undo2 size={12}/>Undo</button>}</span>}
-async function undoPayment(id:number,who:string){const reason=window.prompt(`Undo the payment to ${who}? Enter the reason (for example: returned by bank, wrong account).`);if(reason===null)return false;await api('wage-payments/'+id+'/reverse',{reason});return true}
+export function PaidChip({x,undo}:any){return <span className="paidchip"><span className="pill good"><CheckCircle2 size={12}/> Paid</span> <small>{ddmmyyyy(x.paid_on)} · UTR <b>{x.utr}</b>{x.paid_from?' · '+x.paid_from:''}</small>{undo&&<button className="textbtn small" onClick={undo} title="Cancel this payment"><Undo2 size={12}/>Cancel</button>}</span>}
+async function undoPayment(id:number,who:string){const reason=window.prompt(`Cancel the payment to ${who}? They will show as unpaid again. Enter the reason (for example: returned by bank, wrong account).`);if(reason===null)return false;await api('wage-payments/'+id+'/reverse',{reason});return true}
 
 const RELATIONS=['Self','Family','Friend','Contractor','Other'];
-const SOURCES=['Scanify','FE'];
+const SOURCES=['Scanify','FE','Field supervisor'];
 const ref=(id:number)=>'BD-'+String(id).padStart(5,'0');
 function usePayOptions(defaultRemark:string){
  const [paid,P]=useState(()=>localStorage.getItem('fl-paid-from')||'YES BANK');
  const [remark,R]=useState(defaultRemark);
  const query=`paid_from=${encodeURIComponent(paid)}&remark=${encodeURIComponent(remark)}`;
  const fields=<><L label="Paid from (Bank / GPay)"><input value={paid} onChange={e=>{P(e.target.value);localStorage.setItem('fl-paid-from',e.target.value)}}/></L>
-  <L label="Remark"><input value={remark} onChange={e=>R(e.target.value)}/></L></>;
+  <L label="Remark on the sheet (optional)"><input value={remark} onChange={e=>R(e.target.value)} placeholder="e.g. FE WAGES"/></L></>;
  return {query,fields};
 }
 
@@ -26,56 +26,56 @@ function PeriodSheet(){
  const ready=from&&to&&from<=to;
  const href=`/api/bank-sheets?start=${from}&end=${to}&wage_type=${encodeURIComponent(type)}&rows=${which}&${opts.query}`;
  const [err,E]=useState('');
- return <Section title="Weekly bank payment sheet" sub="One Excel for finance with every approved wage sheet whose work period falls in these dates. Work details and bank details sit side by side on each row.">
+ return <Section title="Weekly bank payment sheet" sub="Download one Excel to pay from: every approved wage sheet with work in these dates, with each worker's bank account on the same row.">
   <div className="fields six">
    <L label="From"><input type="date" value={from} onChange={e=>F(e.target.value)}/></L>
    <L label="To"><input type="date" value={to} onChange={e=>T(e.target.value)}/></L>
    <L label="Wage type"><select value={type} onChange={e=>Ty(e.target.value)}><option value="">All wage types</option><option>Regular wages</option><option>FE wages</option></select></L>
-   <L label="Rows"><select value={which} onChange={e=>W(e.target.value)}><option value="unpaid">Unpaid only (to pay)</option><option value="all">All, with paid status</option></select></L>
+   <L label="Which workers"><select value={which} onChange={e=>W(e.target.value)}><option value="unpaid">Only those not paid yet</option><option value="all">Everyone, showing who is paid</option></select></L>
    {opts.fields}
   </div>
   <div className="row gap"><a className={'primary'+(ready?'':' disabled')} href={ready?href:undefined} onClick={async e=>{if(!ready){e.preventDefault();E('Choose the from and to dates.');return}e.preventDefault();E('');const r=await fetch(href);if(!r.ok){const b=await r.json().catch(()=>({}));E(b.detail||'Could not prepare the sheet.');return}const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`Bank-payments-${from}-to-${to}.xlsx`;a.click();URL.revokeObjectURL(a.href)}}><Download size={14}/>Download weekly sheet</a></div>
   <ErrorText e={err}/>
-  <p className="muted small">Rows without bank details or a bank name are highlighted in red. After paying, finance fills the yellow UTR / REFERENCE and PAID ON columns; upload the file under Paid wages to mark those rows paid.</p>
+  <p className="muted small">Workers without a bank account or bank name show in red: add their bank details above first. After paying, type the UTR and payment date in the yellow columns, then upload the file under <b>Paid wages</b> to mark them paid.</p>
  </Section>
 }
 
 export const bankLabel=(b:any)=>`${b.name} · ${b.bank?b.bank+' · ':''}····${b.last_four||String(b.account_no||'').slice(-4)} · ${b.ifsc}${b.employee_name&&b.employee_name!==b.name?' · for '+b.employee_name:''}`;
 
 /** Add new bank details. The account holder may be a friend or family member of the employee. */
-export function BankForm({initial={},onSaved,cancel}:any){
+export function BankForm({initial={},onSaved,cancel,person='worker'}:any){
  const [f,F]=useState<any>({name:'',account_no:'',ifsc:'',bank:'',employee_name:'',emp_code:'',ulb:'',source:'Scanify',relation:'',pc_name:'',phone:'',note:'',...initial});
  const [ulbList,setUlbs]=useState<string[]>([]);
  const set=(k:string)=>(e:any)=>F({...f,[k]:e.target.value});
  const differs=f.employee_name&&f.name&&f.employee_name.trim().toLowerCase()!==f.name.trim().toLowerCase();
  return <div className="bankform">
   <div className="fields six">
-   <L label="Source"><select value={f.source} onChange={set('source')}>{SOURCES.map(x=><option key={x}>{x}</option>)}</select></L>
+   {person!=='supervisor'&&<L label="Works in"><select value={f.source} onChange={set('source')}>{SOURCES.map(x=><option key={x}>{x}</option>)}</select></L>}
    <L label="ULB"><input value={f.ulb} onChange={set('ulb')} list="bank-ulbs" placeholder="All ULBs · select or type"/><datalist id="bank-ulbs">{ulbList.map(x=><option key={x} value={x}/>)}</datalist></L>
-   <EmployeePicker f={f} onType={(v:string)=>F({...f,employee_name:v})} onPick={(e:any)=>F({...f,employee_name:e.name,emp_code:e.code||f.emp_code,ulb:e.ulb||f.ulb,source:e.source,name:f.name||e.name})} onUlbs={setUlbs}/>
-   <L label="Employee code"><input value={f.emp_code} onChange={set('emp_code')} placeholder="Fills in when you select"/></L>
-   <L label="Account holder name (as in bank)"><input value={f.name} onChange={set('name')} placeholder="Can differ from the employee"/></L>
-   <L label="Relation to employee"><select value={f.relation||(differs?'':'Self')} onChange={set('relation')}><option value="">{differs?'Select…':'Self'}</option>{RELATIONS.map(x=><option key={x}>{x}</option>)}</select></L>
+   <EmployeePicker f={f} person={person} onType={(v:string)=>F({...f,employee_name:v})} onPick={(e:any)=>F({...f,employee_name:e.name,emp_code:e.code||f.emp_code,ulb:e.ulb||f.ulb,source:e.source,name:f.name||e.name})} onUlbs={setUlbs}/>
+   <L label={person==='supervisor'?'Supervisor ID':'Worker code (Scanify / FE)'}><input value={f.emp_code} onChange={set('emp_code')} placeholder="Fills in when you select"/></L>
+   <L label="Account holder name (as in bank)"><input value={f.name} onChange={set('name')} placeholder={`Can differ from the ${person}`}/></L>
+   <L label={`Account holder is the ${person}'s`}><select value={f.relation||(differs?'':'Self')} onChange={set('relation')}><option value="">{differs?'Select…':'Self'}</option>{RELATIONS.map(x=><option key={x}>{x}</option>)}</select></L>
    <L label="Account number"><input value={f.account_no} onChange={set('account_no')} inputMode="numeric"/></L>
    <L label="IFSC"><input value={f.ifsc} onChange={e=>F({...f,ifsc:e.target.value.toUpperCase()})} placeholder="SBIN0001234"/></L>
    <L label="Bank name"><input value={f.bank} onChange={set('bank')} placeholder="e.g. STATE BANK OF INDIA" required/></L>
-   <L label="PC name"><input value={f.pc_name} onChange={set('pc_name')} placeholder="Can be added later"/></L>
+   <L label="Project Coordinator (PC)"><input value={f.pc_name} onChange={set('pc_name')} placeholder="Can be added later"/></L>
    <L label="Phone"><input value={f.phone} onChange={set('phone')} placeholder="Optional"/></L>
    <L label="Note"><input value={f.note} onChange={set('note')} placeholder="Who confirmed the account"/></L>
   </div>
-  {differs&&<Note kind="warn">The account holder ({f.name}) is not the employee ({f.employee_name}). Choose the relation and note who confirmed this account.</Note>}
+  {differs&&<Note kind="warn">The account holder ({f.name}) is not the {person} ({f.employee_name}). Choose how they are related and note who confirmed this account.</Note>}
   <div className="row gap">{cancel&&<button className="soft" onClick={cancel}>Cancel</button>}
    <Busy label="Save bank details" run={async()=>{const r=await api('bank-details',{...f,relation:f.relation||(differs?'':'Self')});onSaved&&onSaved(r.id)}}/></div>
  </div>
 }
 
 /** Employee name: type a few letters and select from Scanify employees, FE records and earlier wage sheets. */
-function EmployeePicker({f,onType,onPick,onUlbs}:any){
+function EmployeePicker({f,onType,onPick,onUlbs,person='worker'}:any){
  const [items,I]=useState<any[]>([]),[open,O]=useState(false),[busy,B]=useState(false);
  const src=SOURCES.includes(f.source)?f.source:'';
  useEffect(()=>{let live=true;B(true);const t=setTimeout(async()=>{try{const r=await api(`bank-details/employees?source=${encodeURIComponent(src)}&ulb=${encodeURIComponent(f.ulb||'')}&search=${encodeURIComponent(f.employee_name||'')}`);if(live){I(r.employees);onUlbs&&onUlbs(r.ulbs)}}catch{}finally{live&&B(false)}},200);return()=>{live=false;clearTimeout(t)}},[src,f.ulb,f.employee_name]);
- return <label className="field" style={{position:'relative'}}><span>Employee name · select or type</span>
-  <input value={f.employee_name} onChange={e=>{onType(e.target.value);O(true)}} onFocus={()=>O(true)} onBlur={()=>setTimeout(()=>O(false),150)} placeholder={src==='FE'?'Search FE teams / employees…':'Search Scanify employees…'} autoComplete="off" role="combobox" aria-expanded={open}/>
+ return <label className="field" style={{position:'relative'}}><span>{person==='supervisor'?'Field supervisor':'Employee name'} · select or type</span>
+  <input value={f.employee_name} onChange={e=>{onType(e.target.value);O(true)}} onFocus={()=>O(true)} onBlur={()=>setTimeout(()=>O(false),150)} placeholder={src==='FE'?'Search FE teams / employees…':src==='Field supervisor'?'Search field supervisors…':'Search Scanify employees…'} autoComplete="off" role="combobox" aria-expanded={open}/>
   {open&&<div role="listbox" style={{position:'absolute',top:'100%',left:0,right:0,zIndex:30,maxHeight:280,overflowY:'auto',background:'var(--panel, #fff)',border:'1px solid #cfd8dc',borderRadius:8,boxShadow:'0 8px 24px rgba(0,0,0,.12)'}}>
    {items.length?items.map((e,i)=><button type="button" role="option" key={i} onMouseDown={ev=>ev.preventDefault()} onClick={()=>{onPick(e);O(false)}} style={{display:'block',width:'100%',textAlign:'left',padding:'7px 10px',border:0,borderBottom:'1px solid #eef2f3',background:'transparent',cursor:'pointer'}}>
     <b>{e.name}</b>{e.has_bank&&<span className="pill good" style={{marginLeft:6}}>bank saved</span>}<small className="block muted">{[e.source,e.code&&'Code '+e.code,e.ulb].filter(Boolean).join(' · ')}</small></button>)
@@ -91,11 +91,11 @@ function EditDetails({b,done}:any){
    <L label="Account holder name (as in bank)"><input value={f.name} onChange={set('name')}/></L>
    <L label="Account number"><input value={f.account_no} onChange={set('account_no')} inputMode="numeric"/></L>
    <L label="IFSC"><input value={f.ifsc} onChange={e=>F({...f,ifsc:e.target.value.toUpperCase()})}/></L>
-   <L label="Employee name"><input value={f.employee_name} onChange={set('employee_name')}/></L>
-   <L label="Employee code"><input value={f.emp_code} onChange={set('emp_code')}/></L>
+   <L label="Worker name"><input value={f.employee_name} onChange={set('employee_name')}/></L>
+   <L label="Worker code (Scanify / FE)"><input value={f.emp_code} onChange={set('emp_code')}/></L>
    <L label="ULB"><input value={f.ulb} onChange={set('ulb')}/></L>
-   <L label="Relation"><select value={f.relation} onChange={set('relation')}>{RELATIONS.map(x=><option key={x}>{x}</option>)}</select></L>
-   <L label="PC name"><input value={f.pc_name} onChange={set('pc_name')}/></L>
+   <L label="Account holder is the worker's"><select value={f.relation} onChange={set('relation')}>{RELATIONS.map(x=><option key={x}>{x}</option>)}</select></L>
+   <L label="Project Coordinator (PC)"><input value={f.pc_name} onChange={set('pc_name')}/></L>
    <L label="Bank name"><input value={f.bank} onChange={set('bank')} required/></L>
    <L label="Phone"><input value={f.phone} onChange={set('phone')}/></L>
    <L label="Note"><input value={f.note} onChange={set('note')}/></L>
@@ -111,27 +111,26 @@ export function BankDetailsPage(){
  const items=(data?.items||[]).filter((r:any)=>showArchived||!r.archived);
  const archivedCount=(data?.items||[]).filter((r:any)=>r.archived).length;
  return <div className="wb-grid">
-  <PeriodSheet/>
-  <Section title="Bank details" sub="Save an account once and select it again on any regular or FE wage sheet. The account holder can be a friend or family member of the employee."
+  <Section title="Bank details" sub="Save each worker's bank account once, then pick it on any wage sheet. The account can belong to a friend or family member of the worker."
    actions={<><Reload load={load}/><button className="primary" onClick={()=>{A(true);Ed(null)}}><Plus size={15}/>Add bank details</button></>}>
    {adding&&<BankForm cancel={()=>A(false)} onSaved={()=>{A(false);load()}}/>}
    {editing&&<EditDetails b={editing} done={(saved:boolean,replaced?:boolean)=>{Ed(null);if(saved){M(replaced?'This account was already used for a claim or payment, so the correction was saved as new bank details and the old account archived. Wage sheets now use the corrected account.':'Bank details updated.');load()}}}/>}
    <ErrorText e={err}/>
    <DataTable rows={items} toolbar={archivedCount?<label className="row gap small"><input type="checkbox" checked={showArchived} onChange={e=>SA(e.target.checked)}/>Show archived ({archivedCount})</label>:null} cols={[
-    {key:'id',label:'Ref',render:r=>ref(r.id)},
+    {key:'employee_name',label:'Worker',render:r=><>{r.employee_name||'—'}<small className="block muted small">{[r.source&&(r.source==='Field supervisor'?'Field supervisor':'Works in '+r.source),r.ulb].filter(Boolean).join(' · ')}</small></>},
+    {key:'name',label:'Account holder',render:r=><>{r.name}{r.archived&&<span className="pill grey" style={{marginLeft:6}}>Archived</span>}{r.relation&&r.relation!=='Self'?<small className="block muted small">{r.relation} of the worker</small>:null}</>},
+    {key:'account_no',label:'Bank account',render:r=><>{r.bank||<span className="pill red">Bank name missing</span>}<small className="block muted small">A/c {r.account_no} · IFSC {r.ifsc}</small></>},
+    {key:'pc_name',label:'PC',render:r=>r.pc_name||<span className="muted small">Not added yet</span>},
+    {key:'used_for',label:'Used on wage sheets',render:r=>r.uses?`${r.uses} · ${r.used_for}`:'Not used yet'},
+    {key:'modified',label:'Last updated',render:r=>stamp(r.modified)},
     {key:'edit',label:'',render:r=><span className="row gap" onClick={e=>e.stopPropagation()}>{r.archived?<Busy cls="soft small" label="Restore" run={async()=>{await api('bank-details/'+r.id+'/restore',{});M(`${r.name} restored.`);load()}}/>:<>
      <button className="soft small" onClick={()=>{Ed(r);A(false)}}><Pencil size={13}/>Edit</button>
      <Busy cls="soft small" label="Delete" confirm={r.uses?`${r.name}'s account is used on ${r.uses} wage sheet payee(s). It cannot be deleted, so it will be archived: hidden from the lists, but kept on those sheets. Continue?`:`Delete bank details for ${r.name} (····${String(r.account_no||'').slice(-4)})? If they are linked to a claim or payment they will be archived instead.`}
       run={async()=>{const x=await api('bank-details/'+r.id+'/delete',{});M(x.deleted?`Deleted bank details for ${r.name}.`:`${r.name} archived because it is used on ${x.used_on.join(', ')}. Restore it any time with "Show archived".`);load()}}/></>}</span>},
-    {key:'employee_name',label:'Employee'},
-    {key:'name',label:'Account holder',render:r=><>{r.name}{r.archived&&<span className="pill grey" style={{marginLeft:6}}>Archived</span>}{r.relation&&r.relation!=='Self'?<small className="block muted small">{r.relation}</small>:null}</>},
-    {key:'account_no',label:'Account number'},{key:'ifsc',label:'IFSC'},{key:'bank',label:'Bank',render:r=>r.bank||<span className="pill red">Bank name missing</span>},
-    {key:'pc_name',label:'PC name',render:r=>r.pc_name||<span className="muted small">Add later</span>},
-    {key:'source',label:'Source'},{key:'ulb',label:'ULB'},
-    {key:'used_for',label:'Used on wage sheets',render:r=>r.uses?`${r.uses} · ${r.used_for}`:'—'},
-    {key:'modified',label:'Updated',render:r=>stamp(r.modified)}]}/>
+    ]} empty="No bank details saved yet. Press “Add bank details” to save a worker's account."/>
    {msg&&<Note>{msg}</Note>}
-  </Section></div>
+  </Section>
+  <PeriodSheet/></div>
 }
 
 /** On a wage comparison: pick saved bank details per payee, or add new ones, at any time including after approval. */
@@ -186,7 +185,7 @@ export function PayeeBank({c,changed}:any){
     <td>{closed||p.payment?(p.holder?bankLabel({...p,name:p.payment?p.paid_holder:p.holder,account_no:p.payment?p.paid_account:p.account_no}):'—'):<select value={p.beneficiary||''} onChange={e=>assign(p.id,e.target.value).catch(x=>M(x.message))} aria-label={'Bank details for '+p.name} style={{maxWidth:340,width:'100%'}}>
      <option value="">No bank details</option>{rank(p).map(b=><option key={b.id} value={b.id}>{b.match?'★ ':''}{bankLabel(b)}</option>)}</select>}</td>
     <td>{!closed&&!p.payment&&<button className="soft small" onClick={()=>A(adding?.id===p.id?null:p)}><Plus size={13}/>New</button>}</td>
-    {approved&&<td>{p.payment?<PaidChip x={p} undo={async()=>{try{if(await undoPayment(p.payment,p.name)){PM(`Payment to ${p.name} undone.`);await load();changed&&changed()}}catch(x:any){M(x.message)}}}/>:!p.beneficiary?<span className="muted small">Add bank details first</span>:bulk&&sel.includes(p.id)?<span className="muted small">Bulk UTR</span>:<input className="utr" value={utrs[p.id]||''} onChange={e=>{U({...utrs,[p.id]:e.target.value.toUpperCase()});if(e.target.value&&!sel.includes(p.id))Sel([...sel,p.id])}} placeholder="UTR / reference" aria-label={'UTR for '+p.name}/>}</td>}</tr>
+    {approved&&<td>{p.payment?<PaidChip x={p} undo={async()=>{try{if(await undoPayment(p.payment,p.name)){PM(`Payment to ${p.name} cancelled.`);await load();changed&&changed()}}catch(x:any){M(x.message)}}}/>:!p.beneficiary?<span className="muted small">Add bank details first</span>:bulk&&sel.includes(p.id)?<span className="muted small">Bulk UTR</span>:<input className="utr" value={utrs[p.id]||''} onChange={e=>{U({...utrs,[p.id]:e.target.value.toUpperCase()});if(e.target.value&&!sel.includes(p.id))Sel([...sel,p.id])}} placeholder="UTR / reference" aria-label={'UTR for '+p.name}/>}</td>}</tr>
     {adding?.id===p.id&&<tr><td colSpan={7}><BankForm initial={{employee_name:p.name,emp_code:p.book_ref||(p.qr_emp_id?String(p.qr_emp_id):''),ulb:c.ulb,source:c.wage_type==='FE wages'?'FE':'Scanify'}}
      cancel={()=>A(null)} onSaved={async(bid:number)=>{A(null);await reloadSaved();await assign(p.id,bid)}}/></td></tr>}
    </React.Fragment>)}</tbody></table></div>
@@ -204,25 +203,25 @@ export function PaidWages(){
  const set=(k:string)=>(e:any)=>F({...f,[k]:e.target.type==='checkbox'?(e.target.checked?'1':''):e.target.value});
  return <div className="wb-grid">
   <ImportPaidSheet done={(t:string)=>{M(t);load()}}/>
-  <Section title="Paid wages" sub="Every wage payment marked paid: when, the UTR, and the account it went to."
-   actions={<><a className="soft small" href={'/api/wage-payments/xlsx?'+q}><Download size={14}/>Excel</a><Reload load={load}/></>}>
+  <Section title="Paid wages" sub="Every wage payment marked as paid: the date, the UTR and the bank account the money went to."
+   actions={<><a className="soft small" href={'/api/wage-payments/xlsx?'+q}><Download size={14}/>Download Excel</a><Reload load={load}/></>}>
    <div className="fields six">
-    <L label="Paid from date"><input type="date" value={f.start} onChange={set('start')}/></L>
-    <L label="Paid to date"><input type="date" value={f.end} onChange={set('end')}/></L>
+    <L label="Paid between"><input type="date" value={f.start} onChange={set('start')}/></L>
+    <L label="and"><input type="date" value={f.end} onChange={set('end')}/></L>
     <L label="Wage type"><select value={f.wage_type} onChange={set('wage_type')}><option value="">All</option><option>Regular wages</option><option>FE wages</option></select></L>
-    <L label="Search"><input value={f.search} onChange={set('search')} placeholder="Name, holder, UTR or PC"/></L>
-    <label className="row gap small" style={{alignSelf:'end',paddingBottom:8}}><input type="checkbox" checked={!!f.reversed} onChange={set('reversed')}/>Show undone payments</label>
+    <L label="Search"><input value={f.search} onChange={set('search')} placeholder="Worker, account holder, UTR or PC"/></L>
+    <label className="row gap small" style={{alignSelf:'end',paddingBottom:8}}><input type="checkbox" checked={!!f.reversed} onChange={set('reversed')}/>Also show cancelled payments</label>
    </div>
    {data&&<div className="summary4"><div><small>Payments</small><b>{data.count}</b></div><div><small>Total paid</small><b>{inr(data.total)}</b></div></div>}
    <ErrorText e={err}/>{msg&&<Note>{msg}</Note>}
-   <DataTable rows={data?.items||[]} initialSort="paid_on" cols={[
+   <DataTable rows={data?.items||[]} initialSort="paid_on" empty="No wages marked paid yet. Pay from the weekly bank payment sheet (Bank details tab), then upload the filled sheet above, or mark workers paid on an approved wage sheet." cols={[
     {key:'paid_on',label:'Paid on',date:true},{key:'utr',label:'UTR / reference',render:r=><b>{r.utr}</b>},
-    {key:'payee_name',label:'Working staff'},{key:'holder',label:'Paid to',render:r=><>{r.holder}<small className="block muted">····{String(r.account_no).slice(-4)} · {r.bank||r.ifsc}</small></>},
+    {key:'payee_name',label:'Worker'},{key:'holder',label:'Paid to',render:r=><>{r.holder}<small className="block muted">····{String(r.account_no).slice(-4)} · {r.bank||r.ifsc}</small></>},
     {key:'amount',label:'Amount',money:true},{key:'paid_from',label:'Paid from'},{key:'ulb',label:'ULB'},{key:'pc_name',label:'PC'},
     {key:'period_from',label:'Work period',render:r=>`${ddmmyyyy(r.period_from)} – ${ddmmyyyy(r.period_to)}`},
-    {key:'comparison',label:'Wage sheet',render:r=>'WC-'+String(r.comparison).padStart(5,'0')},
+    {key:'comparison',label:'Wage sheet',render:r=>'Sheet no. '+r.comparison},
     {key:'author_name',label:'Recorded by',render:r=><>{r.author_name}<small className="block muted">{stamp(r.created)}{r.source==='Sheet upload'?' · uploaded':''}</small></>},
-    {key:'reversed',label:'',render:r=>r.reversed?<span className="pill grey" title={r.reverse_reason}>Undone: {r.reverse_reason}</span>:<button className="textbtn small" onClick={async()=>{try{if(await undoPayment(r.id,r.payee_name)){M(`Payment to ${r.payee_name} undone.`);load()}}catch(x:any){M(x.message)}}}><Undo2 size={12}/>Undo</button>}]}/>
+    {key:'reversed',label:'',render:r=>r.reversed?<span className="pill grey" title={r.reverse_reason}>Cancelled: {r.reverse_reason}</span>:<button className="textbtn small" onClick={async()=>{try{if(await undoPayment(r.id,r.payee_name)){M(`Payment to ${r.payee_name} cancelled.`);load()}}catch(x:any){M(x.message)}}}><Undo2 size={12}/>Cancel payment</button>}]}/>
   </Section></div>
 }
 
@@ -230,20 +229,20 @@ function ImportPaidSheet({done}:any){
  const [doc,D]=useState<any>(null),[preview,P]=useState<any>(null),[err,E]=useState(''),[busy,B]=useState(false);
  const [paidOn,PO]=useState(today()),[paidFrom,PF]=useState(()=>localStorage.getItem('fl-paid-from')||'YES BANK');
  const read=async(id:number)=>{E('');P(null);try{P(await api('wage-payments/import',{document:id,paid_on:paidOn,paid_from:paidFrom}))}catch(x:any){E(x.message)}};
- return <Section title="Upload paid bank sheet" sub="Finance fills UTR / REFERENCE (and PAID ON) in the bank payment sheet from this app. Upload it here to mark all those rows paid at once.">
+ return <Section title="Upload the paid bank sheet" sub="After paying, type the UTR (and payment date) into the weekly bank payment sheet downloaded from this app, then upload it here. Every row with a UTR is marked paid in one go.">
   <div className="fields six">
    <L label="Filled bank payment sheet (.xlsx)"><input type="file" accept=".xlsx" disabled={busy} onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;B(true);try{const fd=new FormData();fd.append('file',file);const r=await api('upload',fd);const id=r.files?.[0]?.id;if(!id)throw Error(r.files?.[0]?.error||'Upload failed.');D({id,name:file.name});await read(id)}catch(x:any){E(x.message)}finally{B(false)}}}/></L>
-   <L label="Paid on (when the sheet has no date)"><input type="date" value={paidOn} max={today()} onChange={e=>PO(e.target.value)}/></L>
-   <L label="Paid from (when the sheet has none)"><input value={paidFrom} onChange={e=>PF(e.target.value)}/></L>
-   {doc&&<div className="field"><span>&nbsp;</span><button className="soft" onClick={()=>read(doc.id)}>Check again</button></div>}
+   <L label="Payment date (if the sheet has none)"><input type="date" value={paidOn} max={today()} onChange={e=>PO(e.target.value)}/></L>
+   <L label="Paid from bank (if the sheet has none)"><input value={paidFrom} onChange={e=>PF(e.target.value)}/></L>
+   {doc&&<div className="field"><span>&nbsp;</span><button className="soft" onClick={()=>read(doc.id)}>Read the file again</button></div>}
   </div>
   {busy&&<p className="muted">Reading the sheet…</p>}<ErrorText e={err}/>
   {preview&&<>
-   <Note kind={preview.ready.length?'info':'warn'}>{preview.file}: {preview.ready.length} row(s) ready to mark paid, total {inr(preview.total)}.{preview.skipped.length?` ${preview.skipped.length} row(s) will be skipped.`:''}{preview.utr_shared?.length?` Shared UTR (bulk transfer): ${preview.utr_shared.join(', ')}.`:''}</Note>
-   {preview.ready.length>0&&<DataTable search={false} rows={preview.ready} cols={[{key:'name',label:'Working staff'},{key:'amount',label:'Amount',money:true},{key:'utr',label:'UTR'},{key:'paid_on',label:'Paid on',date:true},{key:'paid_from',label:'Paid from'}]}/>}
-   {preview.skipped.length>0&&<details><summary>Skipped rows ({preview.skipped.length})</summary><DataTable search={false} rows={preview.skipped} cols={[{key:'name',label:'Working staff'},{key:'utr',label:'UTR'},{key:'reason',label:'Why skipped'}]}/></details>}
+   <Note kind={preview.ready.length?'info':'warn'}>{preview.file}: {preview.ready.length} worker(s) ready to mark paid, total {inr(preview.total)}.{preview.skipped.length?` ${preview.skipped.length} row(s) will be skipped (see why below).`:''}{preview.utr_shared?.length?` One UTR covers several workers (bulk transfer): ${preview.utr_shared.join(', ')}.`:''}</Note>
+   {preview.ready.length>0&&<DataTable search={false} rows={preview.ready} cols={[{key:'name',label:'Worker'},{key:'amount',label:'Amount',money:true},{key:'utr',label:'UTR'},{key:'paid_on',label:'Paid on',date:true},{key:'paid_from',label:'Paid from'}]}/>}
+   {preview.skipped.length>0&&<details><summary>Skipped rows ({preview.skipped.length})</summary><DataTable search={false} rows={preview.skipped} cols={[{key:'name',label:'Worker'},{key:'utr',label:'UTR'},{key:'reason',label:'Why skipped'}]}/></details>}
    <div className="row gap"><button className="soft" onClick={()=>{P(null);D(null)}}>Cancel</button>
-    {preview.ready.length>0&&<Busy label={`Mark ${preview.ready.length} paid · ${inr(preview.total)}`} confirm={`Mark ${preview.ready.length} payee(s) paid from ${preview.file}?`} run={async()=>{const r=await api('wage-payments/import',{document:doc.id,paid_on:paidOn,paid_from:paidFrom,commit:true});localStorage.setItem('fl-paid-from',paidFrom);P(null);D(null);done(`Marked ${r.count} payee(s) paid from the uploaded sheet · ${inr(r.total)}.`)}}/>}</div>
+    {preview.ready.length>0&&<Busy label={`Mark ${preview.ready.length} paid · ${inr(preview.total)}`} confirm={`Mark ${preview.ready.length} worker(s) as paid from ${preview.file}?`} run={async()=>{const r=await api('wage-payments/import',{document:doc.id,paid_on:paidOn,paid_from:paidFrom,commit:true});localStorage.setItem('fl-paid-from',paidFrom);P(null);D(null);done(`Marked ${r.count} worker(s) as paid from the uploaded sheet · ${inr(r.total)}.`)}}/>}</div>
   </>}
  </Section>
 }

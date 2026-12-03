@@ -30,7 +30,7 @@ COLUMNS = {
     "modified": "TEXT NOT NULL DEFAULT ''",
     "archived": "TEXT",
 }
-SOURCES = ["Scanify", "FE"]  # Scanify = house/plate scanning staff; FE = Scanify FE work records
+SOURCES = ["Scanify", "FE", "Field supervisor"]  # Scanify = house/plate scanning staff; FE = Scanify FE work records
 RELATIONS = ["Self", "Family", "Friend", "Contractor", "Other"]
 IFSC = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 
@@ -163,6 +163,7 @@ def update(db, u, bid, p):
         new = insert(db, "beneficiary", **keep, created=stamp, modified=stamp)
         db.execute("UPDATE beneficiary SET archived=?,modified=? WHERE id=?", (stamp, stamp, bid))
         moved = db.execute("UPDATE wage_comparison_payee SET beneficiary=? WHERE beneficiary=?", (new, bid)).rowcount
+        moved += db.execute("UPDATE fs_expense_sheet SET beneficiary=? WHERE beneficiary=?", (new, bid)).rowcount
         audit(db, u["id"], "Archived bank details (replaced)", "beneficiary", bid, f"Replaced by BD-{new:05d}; kept for {', '.join(fixed)}")
         audit(db, u["id"], "Saved corrected bank details", "beneficiary", new, f"Replaces BD-{bid:05d}: {detail}; {moved} wage sheet payee(s) moved")
         return new
@@ -435,6 +436,9 @@ def employees(db, u, source="", ulb="", search="", limit=60):
     if source in ("", "FE"):
         for r in rows(db, "SELECT DISTINCT emp_name name,emp_code code,ulb_name ulb FROM scanify_fe_work ORDER BY emp_name COLLATE NOCASE"):
             add(r["name"], r["code"], r["ulb"], "FE")
+    if source in ("", "Field supervisor"):
+        for r in rows(db, "SELECT name,code,ulb FROM fs_supervisor WHERE archived IS NULL ORDER BY name COLLATE NOCASE"):
+            add(r["name"], r["code"], r["ulb"], "Field supervisor")
     # Payees on earlier wage sheets: FE sheets count as FE, regular sheets as Scanify.
     for r in rows(db, "SELECT DISTINCT y.name,coalesce(nullif(l.book_ref,''),l.qr_emp_id,'') code,c.ulb,c.wage_type FROM wage_comparison_payee y "
                       "JOIN wage_comparison_line l ON l.id=y.line JOIN wage_comparison c ON c.id=l.comparison ORDER BY y.name COLLATE NOCASE"):
@@ -463,7 +467,9 @@ def _links(db, bid):
               ("wage claim", "SELECT count(*) FROM claim WHERE beneficiary=?"),
               ("payment", "SELECT count(*) FROM payment WHERE beneficiary=?"),
               ("verified mapping", "SELECT count(*) FROM mapping WHERE beneficiary=?"),
-              ("Scanify identity", "SELECT count(*) FROM scanify_identity WHERE beneficiary=?")]
+              ("Scanify identity", "SELECT count(*) FROM scanify_identity WHERE beneficiary=?"),
+              ("supervisor expense payee", "SELECT count(*) FROM fs_expense_sheet WHERE beneficiary=?"),
+              ("supervisor expense payment", "SELECT count(*) FROM fs_payment WHERE beneficiary=?")]
     return [f"{n} {label}{'s' if n > 1 else ''}" for label, sql in checks for n in [db.execute(sql, (bid,)).fetchone()[0]] if n]
 
 
