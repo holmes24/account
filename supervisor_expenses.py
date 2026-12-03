@@ -17,7 +17,10 @@ from decimal import Decimal
 from database import amount, audit, clean, day, fmt, insert, now, one, require, rows
 
 CATEGORIES = ["Petrol", "Xerox", "Travelling", "Water bottle", "Water can", "Training", "Courier",
-              "Auto", "Mattress", "Stationery", "Room accessories", "Other"]
+              "Auto", "Mattress", "Stationery", "Room accessories", "Hotel / Lodge", "Fooding", "Room rent & bills",
+              "Parking & toll", "Porter & labour", "Medical", "Repair & hardware", "Mobile recharge", "Other"]
+# Whole rupees for the final payable, as written on the paper sheet ("say Rs. 454/-").
+ONE_RUPEE = Decimal(1)
 # Who paid matters: a company QR payment was already paid by the company and is never reimbursed to the supervisor.
 COMPANY_QR = "Company QR (paid by company)"
 PAYMENT_MODES = ["Cash", "Own QR / UPI (paid by supervisor)", COMPANY_QR, "Bank transfer", "Other"]
@@ -357,7 +360,27 @@ def _details(d):
             out[key] = fmt(amount(d[key]))
     if d.get("separate_auto") in (True, 1, "1", "true", "yes"):
         out["separate_auto"] = True
+    # The accountant's cut on an amount, as marked in red on the paper sheet: {"Auto": "24"}.
+    cuts = d.get("cuts") or {}
+    require(isinstance(cuts, dict), "Deductions are not valid.")
+    kept = {}
+    for category, raw in cuts.items():
+        require(category in CATEGORIES, f"Unknown expense category: {category}.")
+        if raw in (None, ""):
+            continue
+        n = amount(raw)
+        if n > 0:
+            kept[category] = fmt(n)
+    if kept:
+        out["cuts"] = kept
+        reason = clean(d.get("cut_reason"), 300)
+        if reason:
+            out["cut_reason"] = reason
     return out
+
+
+def _cut_total(line):
+    return sum((Decimal(v) for v in ((line.get("details") or {}).get("cuts") or {}).values()), Decimal(0))
 
 
 def _line(p, period):
@@ -366,9 +389,15 @@ def _line(p, period):
     description = clean(p.get("description"), 500)
     require(amounts, f"Enter at least one amount for the line dated {when}" + (f" ({description})." if description else "."))
     start, end = period
-    require(start <= when <= end, f"The line dated {when} is outside the expense period {start} to {end}.")
+    require(start <= when <= end, f"The line dated {_ddmm(when)} is outside the expense period {_ddmm(start)} to {_ddmm(end)}. "
+                                  "Check the date on the paper sheet (a wrong month is a common slip).")
+    details = _details(p.get("details") or {})
+    for category, cut in (details.get("cuts") or {}).items():
+        label = f"{_ddmm(when)} {description or ''}".strip()
+        require(category in amounts, f"{label}: there is a deduction under {category} but no {category} amount.")
+        require(Decimal(cut) <= Decimal(amounts[category]), f"{label}: the deduction of ₹{cut} under {category} is more than the ₹{amounts[category]} claimed.")
     return dict(date=when, description=description, amounts=amounts, payment_mode=clean(p.get("payment_mode"), 100),
-                note=clean(p.get("note"), 1000), details=_details(p.get("details") or {}))
+                note=clean(p.get("note"), 1000), details=details)
 
 
 def _total(amounts):
@@ -388,8 +417,9 @@ def _history(db, u, sid, version, event, detail):
 
 
 def _describe(line):
-    parts = ", ".join(f"{k} {v}" for k, v in line["amounts"].items())
-    return f"{line['date']} {line['description'] or '-'} ({parts}){' · ' + line['payment_mode'] if line['payment_mode'] else ''}"
+    cuts = (line.get("details") or {}).get("cuts") or {}
+    parts = ", ".join(f"{k} {v}" + (f" less {cuts[k]}" if k in cuts else "") for k, v in line["amounts"].items())
+    return f"{_ddmm(line['date'])} {line['description'] or '-'} ({parts}){' · ' + line['payment_mode'] if line['payment_mode'] else ''}"
 
 
 def find_sheet(db, u, supervisor, start, end):
@@ -505,6 +535,10 @@ def detail(db, u, sheet_id):
             pass
     s["categories"] = CATEGORIES
     s["checks"] = checks(db, s)
+    import supervisor_settlement
+    s["settlement"] = supervisor_settlement.figures(db, s, s["checks"])
+    # Payable is what the accountant passed: claimed less their deductions, advances and company QR, in whole rupees.
+    s["checks"]["payable_total"] = s["settlement"]["payable"]
     s["overlaps"] = overlapping(db, s["supervisor"], s["period_start"], s["period_end"], exclude=sheet_id)
     s["others"] = rows(db, "SELECT id,version,period_start,period_end,status FROM fs_expense_sheet WHERE supervisor=? AND id!=? ORDER BY period_start", (s["supervisor"], sheet_id))
     import supervisor_payments
@@ -535,6 +569,7 @@ def checks(db, s):
     by_line, eligible, over, flagged, provisional = {}, Decimal(0), Decimal(0), 0, False
     units = defaultdict(lambda: [Decimal(0), None, []])
     company, shared = Decimal(0), 0
+    food_days = {x["date"] for x in s["lines"] if "Fooding" in x["amounts"]}
     for x in s["lines"]:
         d = x.get("details") or {}
         results = []
@@ -559,9 +594,13 @@ def checks(db, s):
                 eligible += claimed
                 continue
             mode = (x["payment_mode"] or "").casefold()
+            days = Decimal(d.get("qty") or 1) or Decimal(1)
             r = ep.evaluate(db, dict(date=x["date"], category=category, claimed=value, verified_km=d.get("km") if code == "petrol_per_km" else None,
                                      claimed_km=d.get("km"), item=x["description"], description=x["description"], qty=d.get("qty"), days=d.get("qty"),
+                                     unit_rate=fmt((claimed / days).normalize()) if code == "fooding_daily_rate" else None,
                                      separate_auto=d.get("separate_auto"), has_evidence=True), provisional=True)
+            if code == "water_bottle" and x["date"] in food_days:
+                r["issues"].append("Fooding is also claimed on this day. The SOP allows no separate water bottle with fooding, unless the PC allowed it.")
             provisional = provisional or bool(r.get("provisional"))
             issues = [_plain(i) for i in r["issues"] if not i.startswith("Supporting bill") and not i.startswith("No confirmed")]
             if r["rule"] and not r.get("policy"):
@@ -583,7 +622,11 @@ def checks(db, s):
             results.append(dict(category=category, rule=r["rule_label"], claimed=value, eligible=r["eligible"], over=fmt(diff) if diff > 0 else "0",
                                 explanation=r["explanation"], issues=issues))
         by_line[x["id"]] = results
-        flagged += 1 if any(Decimal(r_["over"]) > 0 or r_["issues"] for r_ in results) else 0
+        # A rate-limit flag is handled once the accountant has entered a cut for that amount; "QR preferred" is advice only.
+        cut_cats = set((d.get("cuts") or {}))
+        advice = _plain("QR payment is preferred for auto charges.")
+        flagged += 1 if any((Decimal(r_["over"]) > 0 and r_["category"] not in cut_cats) or [i for i in r_["issues"] if i != advice]
+                            for r_ in results) else 0
     for name, (qty, cap, ids) in units.items():
         if cap is not None and qty > Decimal(cap):
             for lid in ids:
@@ -613,7 +656,10 @@ def listing(db, u, search="", pc="", supervisor=""):
         lines = _lines(db, x["id"])
         _, x["total"] = _totals(lines)
         c = checks(db, dict(supervisor=x["supervisor"], lines=lines))
-        x.update(company_paid=c["company_paid"], payable=c["payable_total"], over_limit=c["over_limit"], flagged=c["flagged"])
+        import supervisor_settlement
+        f = supervisor_settlement.figures(db, dict(x, lines=lines), c, light=True)
+        x.update(company_paid=f["company_qr"], payable=f["payable"], deductions=f["deductions"], advance=f["advance"],
+                 over_limit=c["over_limit"], flagged=c["flagged"])
         x["open_uploads"] = db.execute("SELECT count(*) FROM fs_upload WHERE supervisor=? AND period_start=? AND period_end=? AND status='Open'",
                                        (x["supervisor"], x["period_start"], x["period_end"])).fetchone()[0]
     import supervisor_payments
@@ -714,6 +760,7 @@ def merge_sheets(db, u, source_id, p):
         sets.append("submitted_on=?"); args.append(src["submitted_on"])
     db.execute(f"UPDATE fs_expense_sheet SET {','.join(sets)} WHERE id=?", (*args, dst["id"]))
     db.execute("UPDATE fs_upload SET sheet=? WHERE sheet=?", (dst["id"], source_id))
+    db.execute("UPDATE fs_adjust SET sheet=? WHERE sheet=?", (dst["id"], source_id))
     version = one(db, "SELECT version FROM fs_expense_sheet WHERE id=?", (dst["id"],))["version"]
     _history(db, u, dst["id"], version, "Merged another supervisor expense sheet into this one",
              dict(merged_from=f"{_ddmm(src['period_start'])} to {_ddmm(src['period_end'])}", period=[start, end], lines=len(lines),
@@ -735,6 +782,8 @@ def delete_sheet(db, u, sheet_id, p):
     audit(db, u["id"], "Deleted supervisor expense sheet", "fs_expense_sheet", sheet_id,
           json.dumps(dict(reason=reason, supervisor=s["supervisor_code"], name=s["name"], period=[s["period_start"], s["period_end"]],
                           total=_totals(lines)[1], lines=[_describe(x) for x in lines]), ensure_ascii=False)[:4000])
+    require(not db.execute("SELECT 1 FROM fs_adjust WHERE sheet=?", (sheet_id,)).fetchone(),
+            "Advances or company QR payments are adjusted on this sheet. Remove them first, so the advance goes back to outstanding.")
     db.execute("UPDATE fs_upload SET sheet=NULL WHERE sheet=?", (sheet_id,))
     db.execute("DELETE FROM fs_expense_line WHERE sheet=?", (sheet_id,))
     db.execute("DELETE FROM fs_expense_history WHERE sheet=?", (sheet_id,))
@@ -743,28 +792,52 @@ def delete_sheet(db, u, sheet_id, p):
 
 
 def xlsx(db, u, sheet_id):
-    """The sheet laid out like the paper form, for printing or sending to the PC."""
+    """The sheet laid out like the paper form, with the accountant's deductions and the settlement at the foot."""
     from io import BytesIO
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
+    from openpyxl.utils import get_column_letter
     s = detail(db, u, sheet_id)
+    st = s["settlement"]
+    cats = [c for c in CATEGORIES if Decimal(s["category_totals"][c]) > 0] or CATEGORIES[:1]
     wb = Workbook(); ws = wb.active; ws.title = "Expenses"
     ws.append(["FIELD SUPERVISOR EXPENSE SHEET"]); ws["A1"].font = Font(bold=True, size=13)
+    last = st.get("last_paid")
     for label, value in [("Supervisor", f"{s['name']} ({s['supervisor_code']})"), ("Contact", s["phone"]), ("ULB", s["ulb"]),
-                         ("PC", s["pc_name"]), ("Submitted on", s["submitted_on"]), ("Period", f"{s['period_start']} to {s['period_end']}")]:
+                         ("PC", s["pc_name"]), ("Submitted on", _ddmm(s["submitted_on"])), ("Expense period", f"{_ddmm(s['period_start'])} to {_ddmm(s['period_end'])}"),
+                         ("Last paid expense", (f"Dt. {_ddmm(last['date'])}, Amount Rs. {_inr(Decimal(last['amount']))}"
+                                                + (f" ({_ddmm(last['period_start'])} to {_ddmm(last['period_end'])})" if last.get("period_start") else "")) if last else "Not known")]:
         ws.append([label, value])
     ws.append([])
-    head = ["Date", "Description"] + CATEGORIES + ["Total", "Payment mode", "Notes"]
-    ws.append(head)
+    ws.append(["Date", "Description"] + cats + ["Total", "Deduction", "Deduction reason", "Who paid", "Notes"])
     for c in ws[ws.max_row]:
         c.font = Font(bold=True); c.alignment = Alignment(wrap_text=True)
     for x in s["lines"]:
-        ws.append([x["date"], x["description"]] + [Decimal(x["amounts"][c]) if c in x["amounts"] else None for c in CATEGORIES]
-                  + [Decimal(x["total"]), x["payment_mode"], x["note"]])
-    ws.append(["", "TOTAL"] + [Decimal(s["category_totals"][c]) for c in CATEGORIES] + [Decimal(s["total"])])
+        cuts = (x.get("details") or {}).get("cuts") or {}
+        cut = sum((Decimal(v) for v in cuts.values()), Decimal(0))
+        ws.append([_ddmm(x["date"]), x["description"]] + [Decimal(x["amounts"][c]) if c in x["amounts"] else None for c in cats]
+                  + [Decimal(x["total"]), -cut if cut else None,
+                     ", ".join(f"{k} less {v}" for k, v in cuts.items()) + (f" ({x['details'].get('cut_reason')})" if cuts and x["details"].get("cut_reason") else ""),
+                     x["payment_mode"], x["note"]])
+    ws.append(["", "TOTAL"] + [Decimal(s["category_totals"][c]) for c in cats] + [Decimal(s["total"]), -Decimal(st["deductions"]) or None])
     for c in ws[ws.max_row]:
         c.font = Font(bold=True)
-    ws.column_dimensions["A"].width = 12; ws.column_dimensions["B"].width = 30
+    ws.append([])
+    money = lambda v: Decimal(v)
+    block = [("Total expenses", money(st["claimed"])), ("Less deductions", -money(st["deductions"])), ("Passed amount", money(st["passed"]))]
+    for a in st["adjustments"]:
+        block.append((f"Less {'advance' if a['kind'] == 'advance' else 'company QR payment'} Dt. {_ddmm(a['date'])}" + (f" ({a['reference']})" if a["reference"] else ""), -money(a["amount"])))
+    if Decimal(st["qr_lines"]) > 0:
+        block.append(("Less lines paid by company QR", -money(st["qr_lines"])))
+    block += [("Net payable", money(st["net"])), ("Rounded off", money(st["round_off"])), ("PAYABLE (say Rs.)", money(st["payable"]))]
+    for label, value in block:
+        ws.append(["", label, value])
+        if label in ("Passed amount", "PAYABLE (say Rs.)", "Net payable"):
+            for c in ws[ws.max_row]:
+                c.font = Font(bold=True)
+    ws.column_dimensions["A"].width = 12; ws.column_dimensions["B"].width = 34
+    for i in range(3, len(cats) + 8):
+        ws.column_dimensions[get_column_letter(i)].width = 12
     buf = BytesIO(); wb.save(buf)
     return buf.getvalue(), f"Supervisor-expenses-{s['supervisor_code']}-{s['period_start']}-to-{s['period_end']}.xlsx"
 
@@ -798,9 +871,16 @@ def migrate(db):  # noqa: F811 - extends the sheet schema with uploads
                "(SELECT 1 FROM fs_upload g WHERE g.sheet=fs_upload.sheet AND g.status='Settled' AND g.id>fs_upload.id)")
     import supervisor_payments
     supervisor_payments.migrate(db)
+    import supervisor_settlement
+    supervisor_settlement.migrate(db)
 
 
-ALIASES = {"Petrol": ["petrol", "fuel", "diesel"], "Xerox": ["xerox", "photocopy", "print"], "Travelling": ["travel", "bus", "train", "ticket"],
+# Checked in this order, so "Room/Hotel exp." is Hotel and "Room rent" is not Room accessories.
+ALIASES = {"Hotel / Lodge": ["hotel", "lodge"], "Room rent & bills": ["room rent", "rent", "electricity", "electric bill", "light bill", "water bill"],
+           "Fooding": ["food", "meal", "breakfast", "lunch", "dinner", "tiffin"], "Parking & toll": ["parking", "toll"],
+           "Porter & labour": ["porter", "labour", "labor", "loading", "hamali"], "Medical": ["medic", "doctor"],
+           "Repair & hardware": ["repair", "hardware", "fitting"], "Mobile recharge": ["mobile", "recharge"],
+           "Petrol": ["petrol", "fuel", "diesel"], "Xerox": ["xerox", "photocopy", "print"], "Travelling": ["travel", "bus", "train", "ticket"],
            "Water bottle": ["water bottle", "bottle"], "Water can": ["water can", "can"], "Training": ["training"], "Courier": ["courier", "post"],
            "Auto": ["auto", "rickshaw"], "Mattress": ["mattress", "matress", "bed"], "Stationery": ["stationery", "stationary"],
            "Room accessories": ["room", "accessor"], "Other": ["other", "misc"]}
@@ -1096,6 +1176,15 @@ def settle(db, u, uid, p):
         g = groups.setdefault(f["origin"], dict(date=f["date"], description=f["description"], payment_mode=f["payment_mode"], note=f["note"], amounts={}, details=f["details"],
                                                 id=int(f["origin"][1:]) if f["origin"].startswith("L") else None))
         g["amounts"][f["category"]] = fmt(Decimal(g["amounts"].get(f["category"], "0")) + Decimal(f["amount"]))
+    for g in groups.values():
+        # A deduction already marked stays, but never more than the amount settled for that category.
+        old = g["details"] or {}
+        cuts = {k: fmt(min(Decimal(v), Decimal(g["amounts"][k]))) for k, v in (old.get("cuts") or {}).items() if k in g["amounts"]}
+        g["details"] = {k: v for k, v in old.items() if k not in ("cuts", "cut_reason")}
+        if cuts:
+            g["details"]["cuts"] = cuts
+            if old.get("cut_reason"):
+                g["details"]["cut_reason"] = old["cut_reason"]
     lines = sorted(groups.values(), key=lambda g: g["date"])
     reason = clean(p.get("reason"), 500) or f"Final sheet from the supervisor's uploaded file {x['file_name']}"
     if x["sheet"]:
