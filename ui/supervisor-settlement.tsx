@@ -40,8 +40,8 @@ export function Settlement({s,id,canWrite,changed}:any){
      <tr><td>Total expenses claimed</td><td className="num">{inr(st.claimed)}</td></tr>
      <tr><td>Less deductions <small>(cuts marked on the lines)</small></td><td className="num neg">{neg(st.deductions)}</td></tr>
      <tr className="sub"><td>Passed amount</td><td className="num">{inr(st.passed)}</td></tr>
-     {st.adjustments.map((a:any)=><tr key={a.id}><td>Less {a.kind==='advance'?'advance given':'paid by company QR'} on {ddmmyyyy(a.date)}{a.reference?<small> ({a.reference})</small>:null}
-      {draft&&<button className="textbtn danger small" title="Remove" onClick={()=>window.confirm('Remove this from the sheet?'+(a.kind==='advance'?' The advance goes back to outstanding.':''))&&run(`supervisor-expenses/adjustments/${a.id}/remove`,{})}><X size={12}/></button>}</td><td className="num neg">{neg(a.amount)}</td></tr>)}
+     {st.adjustments.map((a:any)=><tr key={a.id}><td>{a.kind==='release'?'Add held amount released':'Less '+({advance:'advance given',qr:'paid by company QR',hold:'amount held back'} as any)[a.kind]} on {ddmmyyyy(a.date)}{a.reference?<small> ({a.reference})</small>:null}{a.kind==='hold'&&a.note?<small> · {a.note}</small>:null}
+      {draft&&<button className="textbtn danger small" title="Remove" onClick={()=>window.confirm('Remove this from the sheet?'+(a.kind==='advance'?' The advance goes back to outstanding.':a.kind==='release'?' The amount goes back to held.':''))&&run(`supervisor-expenses/adjustments/${a.id}/remove`,{})}><X size={12}/></button>}</td><td className={'num'+(a.kind==='release'?'':' neg')}>{a.kind==='release'?'+ '+inr(a.amount):neg(a.amount)}</td></tr>)}
      {Number(st.qr_lines)>0&&<tr><td>Less lines marked “paid by company QR”</td><td className="num neg">{neg(st.qr_lines)}</td></tr>}
      <tr className="sub"><td>Net payable</td><td className="num">{inr(st.net)}</td></tr>
      {Number(st.round_off)!==0&&<tr><td>Rounded off</td><td className="num">{Number(st.round_off)>0?'+ '+inr(st.round_off):'− '+inr(String(-Number(st.round_off)))}</td></tr>}
@@ -51,6 +51,8 @@ export function Settlement({s,id,canWrite,changed}:any){
     {draft&&<div className="row gap mt" style={{flexWrap:'wrap'}}>
      <button className="soft small" onClick={()=>F({kind:'advance',advance:st.open_advances[0]?.id||'',amount:''})}><Plus size={13}/>Less advance</button>
      <button className="soft small" onClick={()=>F({kind:'qr',date:s.period_end,amount:'',reference:''})}><Plus size={13}/>Less company QR payment</button>
+     <button className="soft small" onClick={()=>F({kind:'hold',date:s.period_end,amount:'',note:''})}><Plus size={13}/>Hold an amount</button>
+     {st.open_holds.length>0&&<button className="soft small" onClick={()=>F({kind:'release',hold:st.open_holds[0].id,amount:''})}><Plus size={13}/>Release held amount</button>}
     </div>}
     {form?.kind==='advance'&&<div className="fs-inline mt">
      {st.open_advances.length?<>
@@ -64,6 +66,14 @@ export function Settlement({s,id,canWrite,changed}:any){
      <L label="Amount"><input inputMode="decimal" value={form.amount} onChange={e=>F({...form,amount:e.target.value})} placeholder="e.g. 3000"/></L>
      <L label="For / reference"><input value={form.reference} onChange={e=>F({...form,reference:e.target.value})} placeholder="e.g. Hotel bill QR"/></L>
      <button className="primary small" onClick={()=>run(`supervisor-expenses/${id}/adjust`,form)}>Take off</button><button className="textbtn small" onClick={()=>F(null)}>Cancel</button></div>}
+    {form?.kind==='hold'&&<div className="fs-inline mt">
+     <L label="Amount to hold back"><input inputMode="decimal" value={form.amount} onChange={e=>F({...form,amount:e.target.value})} placeholder="e.g. 500"/></L>
+     <L label="Reason"><input value={form.note} onChange={e=>F({...form,note:e.target.value})} placeholder="e.g. hotel bill to be verified with PC" style={{minWidth:240}}/></L>
+     <button className="primary small" onClick={()=>run(`supervisor-expenses/${id}/adjust`,form)}>Hold</button><button className="textbtn small" onClick={()=>F(null)}>Cancel</button></div>}
+    {form?.kind==='release'&&<div className="fs-inline mt">
+     <L label="Held amount to release"><select value={form.hold} onChange={e=>F({...form,hold:e.target.value})}>{st.open_holds.map((h:any)=><option key={h.id} value={h.id}>{inr(h.left)} held on sheet {ddmmyyyy(h.period_start)}–{ddmmyyyy(h.period_end)}{h.note?' · '+h.note:''}</option>)}</select></L>
+     <L label="Amount to release"><input inputMode="decimal" value={form.amount} onChange={e=>F({...form,amount:e.target.value})} placeholder="All of it"/></L>
+     <button className="primary small" onClick={()=>run(`supervisor-expenses/${id}/adjust`,form)}>Add to this sheet</button><button className="textbtn small" onClick={()=>F(null)}>Cancel</button></div>}
     <ErrorText e={err}/>
    </div>
    <div className="fs-side">
@@ -82,6 +92,7 @@ export function Settlement({s,id,canWrite,changed}:any){
     {st.open_advances.length?<ul className="fs-adv">{st.open_advances.map((a:any)=><li key={a.id}>{ddmmyyyy(a.date)} · <b>{inr(a.outstanding)}</b>{Number(a.adjusted)>0&&<span className="muted small"> of {inr(a.amount)}</span>}{a.reference&&<span className="muted small"> · {a.reference}</span>}</li>)}</ul>
      :<p className="muted small">None.</p>}
     {canWrite&&<button className="textbtn small" onClick={()=>F({kind:'new-advance'})}><Plus size={12}/>Record advance given</button>}
+    {st.open_holds.length>0&&<><h4 className="mt">Held back on earlier sheets</h4><ul className="fs-adv">{st.open_holds.map((h:any)=><li key={h.id}><b>{inr(h.left)}</b> on {ddmmyyyy(h.period_start)}–{ddmmyyyy(h.period_end)}{h.note&&<span className="muted small"> · {h.note}</span>}</li>)}</ul></>}
    </div>
   </div>
   {form?.kind==='new-advance'&&<AdvanceForm supervisor={s.supervisor} name={s.name} close={()=>F(null)} saved={async()=>{F(null);await changed()}}/>}
@@ -92,7 +103,7 @@ export function Settlement({s,id,canWrite,changed}:any){
 export function AdvancesSection({canWrite,supervisors}:any){
  const [all,setAll]=useState(false);
  const [list,err,load]=useLoad<any>('supervisor-expenses/advances'+(all?'':'?open=1'),[all]);
- const [add,A]=useState<any>(null);const [pick,Pk]=useState('');
+ const [add,A]=useState<any>(null);const [pick,Pk]=useState('');const [ret,Ret]=useState<any>(null),[rerr,RE]=useState('');
  const items=list?.items||[];
  const total=items.reduce((t:number,a:any)=>t+Number(a.outstanding||0),0);
  return <Section title="Advances given to field supervisors" sub="Each advance stays outstanding until it is taken off an expense sheet (Settlement, on the sheet)."
@@ -101,11 +112,20 @@ export function AdvancesSection({canWrite,supervisors}:any){
   <div className="row gap" style={{marginBottom:8}}><label className="small"><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)}/> Show fully adjusted and cancelled advances too</label><span className="muted small">Outstanding: <b>{inr(String(total))}</b></span></div>
   <ErrorText e={err}/>
   <DataTable rows={items} cols={[{key:'supervisor_name',label:'Supervisor',render:(r:any)=><>{r.supervisor_name}<small>{r.supervisor_code} · PC {r.pc_name||'—'}</small></>},
-   {key:'date',label:'Given on',date:true},{key:'amount',label:'Amount',money:true},{key:'adjusted',label:'Adjusted',money:true},{key:'outstanding',label:'Still to adjust',money:true},
+   {key:'date',label:'Given on',date:true},{key:'amount',label:'Amount',money:true},{key:'adjusted',label:'Taken off sheets',money:true},{key:'recovered',label:'Returned',render:(r:any)=>Number(r.recovered)>0?<>{inr(r.recovered)}{(r.returns||[]).map((x:any,i:number)=><small key={i}>{ddmmyyyy(x.date)}{x.mode?' · '+x.mode:''}</small>)}</>:'—',num:true},{key:'outstanding',label:'Still to adjust',money:true},
    {key:'reference',label:'Reference',render:(r:any)=><>{r.reference||'—'}<small>{[r.paid_from,r.note].filter(Boolean).join(' · ')}</small></>},
    {key:'against',label:'Taken off on',render:(r:any)=>r.cancelled?<span className="pill grey">Cancelled: {r.cancel_reason}</span>:(r.against||[]).map((j:any)=><small key={j.sheet}>{inr(j.amount)} on sheet {ddmmyyyy(j.period_start)}–{ddmmyyyy(j.period_end)}</small>)},
-   {key:'id',label:'',render:(r:any)=>canWrite&&!r.cancelled&&!(r.against||[]).length?<Busy cls="textbtn danger small" label="Cancel" run={async()=>{const reason=window.prompt('Cancel this advance entry? Type the reason (for example: entered twice).');if(!reason)return;await api(`supervisor-expenses/advances/${r.id}/cancel`,{reason});await load()}}/>:null}]}
+   {key:'id',label:'',render:(r:any)=>canWrite&&!r.cancelled?<span className="row gap">{Number(r.outstanding)>0&&<button className="textbtn small" onClick={()=>Ret({adv:r,amount:'',rdate:today(),mode:'',reference:''})}>Money returned</button>}{!(r.against||[]).length&&!Number(r.recovered)&&<Busy cls="textbtn danger small" label="Cancel" run={async()=>{const reason=window.prompt('Cancel this advance entry? Type the reason (for example: entered twice).');if(!reason)return;await api(`supervisor-expenses/advances/${r.id}/cancel`,{reason});await load()}}/>}</span>:null}]}
    empty="No advances outstanding."/>
+  {ret&&<Modal title={`Advance money returned by ${ret.adv.supervisor_name}`} sub={`Advance of ${inr(ret.adv.amount)} given ${ddmmyyyy(ret.adv.date)}; ${inr(ret.adv.outstanding)} not yet spent or returned.`} onClose={()=>Ret(null)}>
+   <div className="pad"><div className="fields">
+    <L label="Returned on"><input type="date" value={ret.rdate||today()} onChange={e=>Ret({...ret,rdate:e.target.value})}/></L>
+    <L label="Amount returned (₹)"><input inputMode="decimal" value={ret.amount} onChange={e=>Ret({...ret,amount:e.target.value})} placeholder={`${ret.adv.outstanding} (all)`}/></L>
+    <L label="How (optional)"><input value={ret.mode} onChange={e=>Ret({...ret,mode:e.target.value})} placeholder="cash, GPay, bank"/></L>
+    <L label="Reference (optional)"><input value={ret.reference} onChange={e=>Ret({...ret,reference:e.target.value})}/></L>
+   </div><ErrorText e={rerr}/></div>
+   <footer><button className="soft" onClick={()=>Ret(null)}>Cancel</button><button className="primary" onClick={async()=>{RE('');try{await api(`supervisor-expenses/advances/${ret.adv.id}/return`,{date:ret.rdate||today(),amount:ret.amount,mode:ret.mode,reference:ret.reference});Ret(null);await load()}catch(x:any){RE(x.message)}}}>Save</button></footer>
+  </Modal>}
   {add&&<AdvanceForm supervisor={add.id} name={add.name} close={()=>A(null)} saved={async()=>{A(null);Pk('');await load()}}/>}
  </Section>;
 }

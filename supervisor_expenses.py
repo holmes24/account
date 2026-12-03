@@ -825,8 +825,10 @@ def xlsx(db, u, sheet_id):
     ws.append([])
     money = lambda v: Decimal(v)
     block = [("Total expenses", money(st["claimed"])), ("Less deductions", -money(st["deductions"])), ("Passed amount", money(st["passed"]))]
+    words = {"advance": "Less advance", "qr": "Less company QR payment", "hold": "Less amount held", "release": "Add held amount released, held"}
     for a in st["adjustments"]:
-        block.append((f"Less {'advance' if a['kind'] == 'advance' else 'company QR payment'} Dt. {_ddmm(a['date'])}" + (f" ({a['reference']})" if a["reference"] else ""), -money(a["amount"])))
+        label = f"{words[a['kind']]} Dt. {_ddmm(a['date'])}" + (f" ({a['reference']})" if a["reference"] else "") + (f" - {a['note']}" if a["kind"] == "hold" and a["note"] else "")
+        block.append((label, money(a["amount"]) if a["kind"] == "release" else -money(a["amount"])))
     if Decimal(st["qr_lines"]) > 0:
         block.append(("Less lines paid by company QR", -money(st["qr_lines"])))
     block += [("Net payable", money(st["net"])), ("Rounded off", money(st["round_off"])), ("PAYABLE (say Rs.)", money(st["payable"]))]

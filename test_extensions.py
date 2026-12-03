@@ -1221,6 +1221,40 @@ class SupervisorExpenses(Base):
         self.assertEqual((n["last_paid"]["source"], n["last_paid"]["date"], n["last_paid"]["amount"]), ("app", "2026-09-12", "454"))
         self.assertTrue(n["last_notes"], "Starts inside the last paid period")
 
+    def test_hold_release_and_advance_return(self):
+        mk = lambda sup, a, b, d, amt: self.ok(self.acct.post("/api/supervisor-expenses", json=dict(
+            **(dict(supervisor=sup) if sup else dict(new_supervisor=dict(name="Hold Sup", pc_name="Hold PC"))), period_start=a, period_end=b,
+            lines=[dict(date=d, description="Hotel", amounts={"Hotel / Lodge": amt})])))["id"]
+        first = mk(None, "2026-09-01", "2026-09-05", "2026-09-02", "1000.40")
+        sup = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["supervisor"]
+        self.assertIn("reason", self.acct.post(f"/api/supervisor-expenses/{first}/adjust", json=dict(kind="hold", amount="300")).json()["detail"])
+        self.assertIn("more than", self.acct.post(f"/api/supervisor-expenses/{first}/adjust", json=dict(kind="hold", amount="2000", note="Bill to verify")).json()["detail"])
+        hold = self.ok(self.acct.post(f"/api/supervisor-expenses/{first}/adjust", json=dict(kind="hold", amount="300", note="Hotel bill to verify")))
+        st = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]
+        self.assertEqual((st["hold"], st["net"], st["payable"]), ("300", "700.40", "700"))
+        second = mk(sup, "2026-09-06", "2026-09-10", "2026-09-07", "500")
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]["open_holds"], [], "A draft's hold is not offered yet")
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{first}/action", json=dict(action="Submit")))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{first}/action", json=dict(action="Approve")))
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["pay"]["approved_amount"], "700")
+        holds = self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]["open_holds"]
+        self.assertEqual([(h["sheet"], h["left"]) for h in holds], [(first, "300")])
+        self.assertIn("Only", self.acct.post(f"/api/supervisor-expenses/{second}/adjust", json=dict(kind="release", hold=holds[0]["id"], amount="400")).json()["detail"])
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{second}/adjust", json=dict(kind="release", hold=holds[0]["id"])))
+        st = self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]
+        self.assertEqual((st["release"], st["payable"], st["open_holds"]), ("300", "800", []))
+        # Advance: part taken off a sheet, part returned in cash; the rest cannot be returned twice.
+        adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-09-06", amount="1000")))["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{second}/adjust", json=dict(kind="advance", advance=adv, amount="600")))
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]["payable"], "200")
+        self.assertIn("before", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-01", amount="100")).json()["detail"])
+        self.assertIn("Only", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-12", amount="500")).json()["detail"])
+        self.assertEqual(self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-12", amount="400", mode="Cash")))["outstanding"], "0")
+        a = next(x for x in self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}"))["items"] if x["id"] == adv)
+        self.assertEqual((a["adjusted"], a["recovered"], a["outstanding"]), ("600", "400", "0"))
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}&open=1"))["items"], [])
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/adjustments/{hold['adjustment']}/remove", json={}).status_code, 400, "An approved sheet's hold stays")
+
     def test_settling_a_later_upload_replaces_the_undecided_one(self):
         a = self.ok(self.acct.post("/api/supervisor-expenses", json=dict(new_supervisor=dict(name="Re Upload Sup", pc_name="Re PC"), period_start="2026-08-01",
                                                                          period_end="2026-08-05", lines=[dict(date="2026-08-02", description="test", amounts={"Xerox": "10"})])))
