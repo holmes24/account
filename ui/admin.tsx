@@ -3,6 +3,7 @@ import {Download,FileText} from 'lucide-react';
 import {api,Modal} from './lib';
 import {PolicyEditor,BLANK,describePolicy} from './policy-editor';
 import {DataTable,Pill,useLoad,Section,Note,ErrorText,Busy,Reload,L,ddmmyyyy,inr,stamp} from './workbench';
+import {AUDIT_TYPES,ENTITY,recordLabel,plainDetail} from './plain';
 
 // ---------------- Rate master ----------------
 const RULE_STATUS:any={'Pending confirmation':['Awaiting approval','amber'],Confirmed:['In use','good'],Retired:['No longer used','grey'],Rejected:['Rejected','red']};
@@ -55,14 +56,14 @@ function Decide({p,retire=false,done}:any){const [d,D]=useState(retire?'':(p.eff
 export function AuditLog(){
  const [q,Q]=useState({entity:'',start:'',end:'',search:''});const [data,err,load]=useLoad<any[]>('audit?'+new URLSearchParams(q),[JSON.stringify(q)]);
  return <Section title="Audit log" sub="Every financial action is recorded with the person and time. Entries cannot be edited." actions={<a className="soft small" href={'/api/reports/audit-exceptions?format=xlsx&start='+q.start+'&end='+q.end}><Download size={14}/>Exceptions to Excel</a>}>
-  <div className="fields four"><L label="Record type"><select value={q.entity} onChange={e=>Q({...q,entity:e.target.value})}><option value="">All</option>{['claim','payment','document','person','rate','policy','batch','wage_comparison','wage_approval_sheet','fooding_roster','scanify_job','scanify_snapshot','scanify_identity','scanify_mapping','scanify_ulb','integration'].map(x=><option key={x}>{x}</option>)}</select></L>
+  <div className="fields four"><L label="Record type"><select value={q.entity} onChange={e=>Q({...q,entity:e.target.value})}><option value="">All</option>{AUDIT_TYPES.map(x=><option key={x} value={x}>{ENTITY[x]||x}</option>)}</select></L>
   <L label="From"><input type="date" value={q.start} onChange={e=>Q({...q,start:e.target.value})}/></L><L label="To"><input type="date" value={q.end} onChange={e=>Q({...q,end:e.target.value})}/></L><L label="Contains"><input value={q.search} onChange={e=>Q({...q,search:e.target.value})}/></L></div>
-  <ErrorText e={err}/><DataTable search={false} rows={data||[]} cols={[{key:'time',label:'Time',render:r=>stamp(r.time)},{key:'actor',label:'By'},{key:'event',label:'Action'},{key:'entity',label:'Record',render:r=>`${r.entity} ${r.entity_id??''}`},{key:'detail',label:'Detail'}]}/></Section>
+  <ErrorText e={err}/><DataTable search={false} rows={data||[]} cols={[{key:'time',label:'Time',render:r=>stamp(r.time)},{key:'actor',label:'By'},{key:'event',label:'Action'},{key:'entity',label:'Record',render:r=>recordLabel(r.entity,r.entity_id)},{key:'detail',label:'Detail',render:r=><span className="wrapcell">{plainDetail(r.detail)}</span>}]}/></Section>
 }
 
 // ---------------- Report centre ----------------
-const reportNames:any={'ulb-wage-summary':'ULB-wise wage summary','employee-wage-report':'Employee-wise wage report','field-vs-scanify':'Field versus Scanify comparison','fe-work-summary':'FE work summary','fe-wage-register':'FE wage register','expense-register':'Expense register','category-expense-summary':'Category-wise expense summary','deduction-report':'Deduction report','fooding-roster-report':'Weekly fooding roster','advance-register':'Advance request and issue register','outstanding-advances':'Outstanding advances','payment-register':'Actual payment register','allocation-report':'Payment allocation report','outstanding-payables':'Outstanding payable report','audit-exceptions':'Audit and exception report'};
-const groups:any={Wages:['ulb-wage-summary','employee-wage-report','field-vs-scanify','fe-work-summary','fe-wage-register'],Expenses:['expense-register','category-expense-summary','deduction-report'],Fooding:['fooding-roster-report'],Advances:['advance-register','outstanding-advances'],Payments:['payment-register','allocation-report','outstanding-payables'],Audit:['audit-exceptions']};
+const reportNames:any={'ulb-wage-summary':'ULB-wise wage summary','employee-wage-report':'Employee-wise wage report','field-vs-scanify':'Field versus Scanify comparison','fe-work-summary':'FE work summary','fe-wage-register':'FE wage register','expense-register':'Expense register','category-expense-summary':'Category-wise expense summary','deduction-report':'Deduction report','fooding-roster-report':'Weekly fooding roster','advance-register':'Advance request and issue register','outstanding-advances':'Outstanding advances (other claims)','supervisor-advances-by-pc':'Supervisor advances by PC','supervisor-advances':'Supervisor advances still to adjust','payment-register':'Actual payment register','allocation-report':'Payment allocation report','outstanding-payables':'Outstanding payable report','audit-exceptions':'Audit and exception report'};
+const groups:any={Wages:['ulb-wage-summary','employee-wage-report','field-vs-scanify','fe-work-summary','fe-wage-register'],Expenses:['expense-register','category-expense-summary','deduction-report'],Fooding:['fooding-roster-report'],Advances:['supervisor-advances-by-pc','supervisor-advances','advance-register','outstanding-advances'],Payments:['payment-register','allocation-report','outstanding-payables'],Audit:['audit-exceptions']};
 export function ReportCenter({s}:any){
  const [name,N]=useState('ulb-wage-summary'),[f,F]=useState({ulb:'',person:'',pcs:'',start:'',end:'',status:''});
  const qs=new URLSearchParams(f).toString();const [data,err]=useLoad<any>(`reports/${name}?format=json&${qs}`,[name,qs]);
@@ -99,15 +100,19 @@ export function Reconciliation(){
 }
 
 // ---------------- Dashboard metrics ----------------
+// Tiles someone has to act on: shown in amber when they are not zero.
+const URGENT=['documents','pending_pcs','pending_sign','approved_payable'];
 export function DashboardMetrics({go,range}:any){
  const [ulb,U]=useState('');const [d,err]=useLoad<any>(`dashboard?start=${range.from||''}&end=${range.to||''}&ulb=${encodeURIComponent(ulb)}`,[range.from,range.to,ulb]);
  if(err)return null;if(!d)return <p className="muted">Loading metrics…</p>;
- const target:any={documents:'Document inbox',unverified_expenses:'Expenses',pending_wage:'Wage comparison',pending_pcs:'Approvals',pending_sign:'Approvals',approved_payable:'Reconciliation',paid:'Reconciliation',advances:'Advances',overdue:'Advances',unallocated:'Reconciliation',sync_failures:'Integrations'};
+ const target:any={documents:'Document inbox',unverified_expenses:'Expenses',pending_wage:'Wages',pending_pcs:'Approvals',pending_sign:'Approvals',approved_payable:'Payments',paid:'Payments',advances:'Advances',overdue:'Advances',unallocated:'Reconciliation',sync_failures:'Integrations'};
+ const hint:any={documents:'Files to check in the Document inbox',unverified_expenses:'Expense claims not yet verified',pending_wage:'Draft or sent wage sheets',pending_pcs:'Wage sheets or rosters a PC must confirm',pending_sign:'Wage sheets, supervisor expense sheets, rosters and cuts waiting for the Signatory',approved_payable:'Approved wages, supervisor expenses and claims still to pay',paid:'Wages, supervisor expenses and claim payments marked paid',advances:'Advances given and not yet adjusted',overdue:'Advances whose bills are late',unallocated:'Company payments not yet matched to a claim',sync_failures:'Scanify fetches that need a retry'};
+ const exTarget=(l:string)=>String(l||'').startsWith('wage_comparison')?'Wages':String(l||'').startsWith('payment')?'Advances':'Approvals';
  return <section className="panel wb-section"><header className="wb-head"><div><h2>Accounts workload</h2><p className="muted">{d.note}</p></div><input placeholder="Filter by ULB" value={ulb} onChange={e=>U(e.target.value)} aria-label="ULB filter"/></header>
- <div className="kpis">{d.metrics.map(m=><button key={m.key} className={'kpi '+(m.kind==='money'?'money':'')+(Number(m.value)>0&&['overdue','sync_failures'].includes(m.key)?' alert':'')} onClick={()=>go(target[m.key])}><small>{m.label}</small><b>{m.kind==='money'?inr(m.value):m.value}</b>{m.amount&&<span>{inr(m.amount)}</span>}</button>)}</div>
- <div className="split2"><div><h3>Exceptions requiring attention</h3>{d.exceptions.length?<ul className="exlist">{d.exceptions.map((x,i)=><li key={i}><Pill v={x.kind}/> {x.text}</li>)}</ul>:<p className="muted">No exceptions.</p>}
+ <div className="kpis">{d.metrics.map(m=><button key={m.key} className={'kpi '+(m.kind==='money'?'money':'')+(Number(m.value)>0&&['overdue','sync_failures'].includes(m.key)?' alert':Number(m.value)>0&&URGENT.includes(m.key)?' urgent':'')} onClick={()=>go(target[m.key])} title={hint[m.key]||''}><small>{m.label}{Number(m.value)>0&&URGENT.includes(m.key)&&<em className="needs">Needs action</em>}</small><b>{m.kind==='money'?inr(m.value):m.value}</b>{m.amount&&<span>{inr(m.amount)}</span>}</button>)}</div>
+ <div className="split2"><div><h3>Exceptions requiring attention</h3>{d.exceptions.length?<ul className="exlist">{d.exceptions.map((x,i)=><li key={i}><button className="linklike" onClick={()=>go(exTarget(x.link))}><Pill v={x.kind}/> {x.text}</button></li>)}</ul>:<p className="muted">No exceptions.</p>}
   <h3 className="mt">Weekly payments recorded</h3>{d.weekly_payments.length?<div className="bars">{d.weekly_payments.map(w=><div key={w.week} title={inr(w.amount)}><i style={{height:Math.max(4,Math.round(Number(w.amount)/Math.max(...d.weekly_payments.map(x=>Number(x.amount)))*70))+'px'}}/><small>{ddmmyyyy(w.week).slice(0,5)}</small></div>)}</div>:<p className="muted">No payments recorded.</p>}</div>
-  <div><h3>Recent activity</h3><ul className="activity">{d.recent.map((a,i)=><li key={i}><b>{a.event}</b><small>{a.name||'System'} · {a.entity} {a.entity_id??''} · {stamp(a.time)}</small></li>)}</ul></div></div></section>
+  <div><h3>Recent activity</h3><ul className="activity">{d.recent.map((a,i)=><li key={i}><b>{a.event}</b><small>{a.name||'System'} · {recordLabel(a.entity,a.entity_id)} · {stamp(a.time)}</small></li>)}</ul></div></div></section>
 }
 
 // ---------------- Expense policy check ----------------
@@ -140,7 +145,7 @@ export function DocumentReview({id,people}:any){
   <L label="Employee"><select value={m.person||''} onChange={e=>F({...m,person:e.target.value})} disabled={r.meta.status==='Verified'}><option value="">Not identified</option>{people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></L>
   <L label="Period from"><input type="date" value={m.period_from||''} onChange={e=>F({...m,period_from:e.target.value})} disabled={r.meta.status==='Verified'}/></L>
   <L label="Period to"><input type="date" value={m.period_to||''} onChange={e=>F({...m,period_to:e.target.value})} disabled={r.meta.status==='Verified'}/></L>
-  <L label="Checked values (one per line: name = value)" wide><textarea rows={3} placeholder={Object.entries(r.meta.values||{}).map(([k,v])=>`${k} = ${v}`).join('\n')||'total = 3328'} value={vals} onChange={e=>V(e.target.value)} disabled={r.meta.status==='Verified'}/></L></div>
+  <L label="Checked totals, one per line, e.g. total = 3328 (optional: only if you want to record a figure you checked)" wide><textarea rows={3} placeholder={Object.entries(r.meta.values||{}).map(([k,v])=>`${k} = ${v}`).join('\n')||'total = 3328'} value={vals} onChange={e=>V(e.target.value)} disabled={r.meta.status==='Verified'}/></L></div>
   {r.meta.status!=='Verified'?<div className="row gap"><Busy cls="soft" label="Save details" run={save('Save')}/><Busy label="Mark verified by me" run={save('Verify')}/></div>:<Busy cls="soft" label="Reopen for correction" run={async()=>{const note=prompt('Reason for reopening');if(note){await api(`documents/${id}/review`,{action:'Reopen',note});load()}}}/>}
   {r.history.length>0&&<details><summary>Correction history ({r.history.length})</summary><ul className="activity">{r.history.map((h,i)=><li key={i}><b>{h.field}</b><small>{String(h.old??'—')} → {String(h.new??'—')} · {h.name} · {stamp(h.time)}</small></li>)}</ul></details>}
  </div>

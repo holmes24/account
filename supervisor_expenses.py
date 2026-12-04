@@ -19,7 +19,7 @@ from database import amount, audit, clean, day, fmt, insert, now, one, require, 
 CATEGORIES = ["Petrol", "Xerox", "Travelling", "Water bottle", "Water can", "Training", "Courier",
               "Auto", "Mattress", "Stationery", "Room accessories", "Hotel / Lodge", "Fooding", "Room rent & bills",
               "Parking & toll", "Porter & labour", "Medical", "Repair & hardware", "Mobile recharge", "Other"]
-# Whole rupees for the final payable, as written on the paper sheet ("say Rs. 454/-").
+# Whole rupee (kept for reference; payable rounding is off, see supervisor_settlement.ROUND_PAYABLE).
 ONE_RUPEE = Decimal(1)
 # Who paid matters: a company QR payment was already paid by the company and is never reimbursed to the supervisor.
 COMPANY_QR = "Company QR (paid by company)"
@@ -831,10 +831,10 @@ def xlsx(db, u, sheet_id):
         block.append((label, money(a["amount"]) if a["kind"] == "release" else -money(a["amount"])))
     if Decimal(st["qr_lines"]) > 0:
         block.append(("Less lines paid by company QR", -money(st["qr_lines"])))
-    block += [("Net payable", money(st["net"])), ("Rounded off", money(st["round_off"])), ("PAYABLE (say Rs.)", money(st["payable"]))]
+    block += [("Net payable", money(st["net"]))] + ([("Rounded off", money(st["round_off"]))] if Decimal(st["round_off"]) != 0 else []) + [("PAYABLE", money(st["payable"]))]
     for label, value in block:
         ws.append(["", label, value])
-        if label in ("Passed amount", "PAYABLE (say Rs.)", "Net payable"):
+        if label in ("Passed amount", "PAYABLE", "Net payable"):
             for c in ws[ws.max_row]:
                 c.font = Font(bold=True)
     ws.column_dimensions["A"].width = 12; ws.column_dimensions["B"].width = 34
@@ -1217,3 +1217,68 @@ def upload_file(db, u, uid):
     from database import DATA
     x = one(db, "SELECT file_name,digest FROM fs_upload WHERE id=?", (uid,))
     return DATA / "files" / x["digest"], x["file_name"]
+
+
+def print_html(db, u, sheet_id):
+    """The sheet as a printable page laid out like the paper form: header, one row per bill line with the red cuts,
+    the settlement at the foot and signature boxes. Same figures as the Excel download."""
+    from html import escape
+    s = detail(db, u, sheet_id)
+    st = s["settlement"]
+    e = lambda v: escape(str(v if v is not None else ""))
+    rs = lambda v: "₹" + _inr(Decimal(v))
+    cats = [c for c in CATEGORIES if Decimal(s["category_totals"][c]) > 0] or CATEGORIES[:1]
+    last = st.get("last_paid")
+    last_txt = (f"Dt. {_ddmm(last['date'])}, {rs(last['amount'])}"
+                + (f" ({_ddmm(last['period_start'])} to {_ddmm(last['period_end'])})" if last.get("period_start") else "")) if last else "Not known"
+    head = "".join(f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>" for k, v in [
+        ("Supervisor", f"{s['name']} ({s['supervisor_code']})"), ("Contact", s["phone"] or "—"), ("ULB", s["ulb"] or "—"),
+        ("PC", s["pc_name"] or "—"), ("Expense period", f"{_ddmm(s['period_start'])} to {_ddmm(s['period_end'])}"),
+        ("Submitted on", _ddmm(s["submitted_on"]) or "—"), ("Last paid expense", last_txt)])
+    rows = []
+    for x in s["lines"]:
+        cuts = (x.get("details") or {}).get("cuts") or {}
+        cells = []
+        for c in cats:
+            amt = x["amounts"].get(c)
+            cut = cuts.get(c)
+            cells.append(f"<td class=n>{rs(amt) if amt else ''}{f'<br><span class=cut>less {rs(cut)}</span>' if cut else ''}</td>")
+        why = (x.get("details") or {}).get("cut_reason") or ""
+        note = "; ".join(t for t in [x["payment_mode"] if x["payment_mode"] and x["payment_mode"] != "Self" else "", x["note"], why] if t)
+        rows.append(f"<tr><td>{_ddmm(x['date'])}</td><td>{e(x['description'])}</td>{''.join(cells)}<td class=n><b>{rs(x['total'])}</b></td><td>{e(note)}</td></tr>")
+    tot = "".join(f"<td class=n>{rs(s['category_totals'][c])}</td>" for c in cats)
+    block = [("Total expenses claimed", rs(st["claimed"])), ("Less deductions (cuts on the lines)", "− " + rs(st["deductions"])), ("Passed amount", rs(st["passed"]))]
+    words = {"advance": "Less advance", "qr": "Less company QR payment", "hold": "Less amount held", "release": "Add held amount released"}
+    for a in st["adjustments"]:
+        label = f"{words[a['kind']]} Dt. {_ddmm(a['date'])}" + (f" ({a['reference']})" if a["reference"] else "")
+        block.append((label, ("+ " if a["kind"] == "release" else "− ") + rs(a["amount"])))
+    if Decimal(st["qr_lines"]) > 0:
+        block.append(("Less lines paid by company QR", "− " + rs(st["qr_lines"])))
+    block.append(("Net payable", rs(st["net"])))
+    if Decimal(st["round_off"]) != 0:
+        block.append(("Rounded off", rs(st["round_off"])))
+    settle = "".join(f"<tr><td>{e(k)}</td><td class=n>{e(v)}</td></tr>" for k, v in block)
+    settle += f"<tr class=pay><td>PAYABLE TO SUPERVISOR</td><td class=n>{rs(st['payable'])}</td></tr>"
+    status = (s.get("pay") or {}).get("status") or "Draft"
+    return f"""<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>Expense sheet {e(s['supervisor_code'])} {_ddmm(s['period_start'])}</title>
+<style>
+body{{font-family:Inter,"Segoe UI",Arial,sans-serif;color:#111;margin:24px;font-size:12px}}
+h1{{font-size:17px;margin:0 0 2px;letter-spacing:.02em}} .sub{{color:#555;margin:0 0 12px}}
+table{{border-collapse:collapse;width:100%}} th,td{{border:1px solid #888;padding:4px 6px;vertical-align:top;text-align:left}}
+.hdr{{width:auto;margin-bottom:12px}} .hdr th{{background:#f1f1f1;width:130px}} .hdr td{{min-width:280px}}
+.lines th{{background:#f1f1f1;font-size:11px}} .n{{text-align:right;white-space:nowrap}} .cut{{color:#b42318;font-size:11px}}
+.lines tfoot td{{font-weight:700;background:#f7f7f7}}
+.foot{{display:flex;gap:24px;margin-top:14px;align-items:flex-start}} .settle{{width:380px}} .settle .pay td{{font-weight:700;background:#eef5ea}}
+.sign{{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;flex:1}} .sign div{{border-top:1px solid #333;padding-top:4px;margin-top:60px;text-align:center}}
+.bar{{margin-bottom:14px}} .bar button{{padding:8px 14px;font:inherit;cursor:pointer}}
+@media print{{.bar{{display:none}} body{{margin:8mm}} @page{{size:A4 landscape}}}}
+</style></head><body>
+<div class=bar><button onclick="window.print()">Print</button> <span class=sub>Status: {e(status)}. Same figures as the Excel download.</span></div>
+<h1>FIELD SUPERVISOR EXPENSE SHEET</h1><p class=sub>Cuts are shown in red under the amount they were taken from.</p>
+<table class=hdr>{head}</table>
+<table class=lines><thead><tr><th>Date</th><th>Description</th>{''.join(f'<th class=n>{e(c)}</th>' for c in cats)}<th class=n>Total</th><th>Paid by / notes</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan=99>No lines.</td></tr>'}</tbody>
+<tfoot><tr><td></td><td>TOTAL</td>{tot}<td class=n>{rs(s['total'])}</td><td></td></tr></tfoot></table>
+<div class=foot><table class=settle>{settle}</table>
+<div class=sign><div>Prepared by (Accounts)</div><div>Checked by (PC)</div><div>Approved by (Signatory)</div></div></div>
+</body></html>"""

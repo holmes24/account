@@ -6,9 +6,9 @@ export function ExpenseAudit({user,refresh,openClaim}:any){
  const [id,select]=useState(0);
  const [sheets,error,reload]=useLoad<any[]>('expense-audit',[id]);
  if(id)return <AuditSheet key={id} id={id} user={user} refresh={refresh} openClaim={openClaim} back={()=>select(0)}/>;
- return <Section title="Expense audit" actions={<Reload load={reload}/>}>
+ return <Section title="Expense audit" sub="Line-by-line check of claims from the “Other claims” tab: bills, Rate master limits and the amount allocated. Field supervisor sheets are checked on the Supervisor expenses tab." actions={<Reload load={reload}/>}>
   <ErrorText e={error}/>
-  <DataTable rows={sheets||[]} empty="No expense sheets submitted yet." onRow={s=>select(s.id)} cols={[
+  <DataTable rows={sheets||[]} empty="Nothing to audit yet. Claims from the “Other claims” tab appear here once they are sent." onRow={s=>select(s.id)} cols={[
    {key:'employee',label:'Supervisor / employee'},{key:'title',label:'Sheet'},{key:'ulb',label:'ULB'},
    {key:'start',label:'From',date:true},{key:'end',label:'To',date:true},
    {key:'reviewed',label:'Lines reviewed',render:s=>s.reviewed+' / '+s.lines},{key:'stage',label:'Status'}]}/>

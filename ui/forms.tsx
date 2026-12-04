@@ -1,4 +1,5 @@
 import {ExpenseRow,ExpenseTotal} from './expense-row';
+import {CellPreview} from './plain';
 import {DocumentReview} from './admin';
 import React,{useState,useRef} from 'react';
 import {UploadCloud,FileText,Trash2,Plus,CheckCircle2,Download,ExternalLink} from 'lucide-react';
@@ -70,7 +71,7 @@ export function Document({d,close,newClaim,refresh,people=[],finance=false}:any)
   if(!expenseGroups.has(tab))expenseGroups.set(tab,[]);
   expenseGroups.get(tab)!.push(row);
  }
- return <Modal title={d.name} sub={[d.channel,d.status,r.method].filter(Boolean).join(' · ')} onClose={close} wide><div className="pad"><div className="row"><a className="soft" href={link} target="_blank" rel="noreferrer"><ExternalLink size={15}/>Open original</a>{d.status==='Needs attention'&&<button className="soft" onClick={async()=>{await api('documents/'+d.id+'/retry',{});await refresh();close()}}>Retry extraction</button>}</div>{d.error&&<p className="error">{d.error}</p>}{r.notice&&<p>{r.notice}</p>}<div className="preview">{photo?<img src={link} alt="Original document"/>:/\.pdf$/i.test(d.name)?<iframe src={link} title="Original PDF"/>:null}<pre>{r.text||'Extraction text will appear after processing. You can also open the original.'}</pre></div>{finance&&<DocumentReview id={d.id} people={people}/>}<h3>Draft entries</h3>{Array.from(expenseGroups,([tab,entries])=>{
+ return <Modal title={d.name} sub={[d.channel,d.status,r.method].filter(Boolean).join(' · ')} onClose={close} wide><div className="pad"><div className="row"><a className="soft" href={link} target="_blank" rel="noreferrer"><ExternalLink size={15}/>Open original</a>{d.status==='Needs attention'&&<button className="soft" onClick={async()=>{await api('documents/'+d.id+'/retry',{});await refresh();close()}}>Retry extraction</button>}</div>{d.error&&<p className="error">{d.error}</p>}{r.notice&&<p>{r.notice}</p>}<div className="preview">{photo?<img src={link} alt="Original document"/>:/\.pdf$/i.test(d.name)?<iframe src={link} title="Original PDF"/>:null}<CellPreview text={r.text}/></div>{finance&&<DocumentReview id={d.id} people={people}/>}<h3>Draft entries</h3>{Array.from(expenseGroups,([tab,entries])=>{
   if(entries.length>200||entries.some(x=>!x.date||!x.amount))return <p key={tab}>Review the entries from {tab} individually and confirm their dates.</p>;
   const dates=entries.map(x=>x.date).sort();
   return <button key={tab} className="primary" onClick={()=>newClaim({kind:'Expenses',lines:entries,start:dates[0],end:dates[dates.length-1],description:d.name+' · '+tab,source:d.id})}>Review {tab} ({entries.length} expense lines)</button>
