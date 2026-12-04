@@ -121,6 +121,8 @@ def init():
         bank_migrate(db)
         from supervisor_expenses import migrate as supervisor_migrate
         supervisor_migrate(db)
+        from supervisor_bills import migrate as bills_migrate
+        bills_migrate(db)
         db.execute("PRAGMA user_version=8")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)

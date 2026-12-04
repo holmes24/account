@@ -38,14 +38,14 @@ export function Settlement({s,id,canWrite,changed}:any){
     <h3 style={{marginTop:0}}>Settlement</h3>
     <table className="fs-calc"><tbody>
      <tr><td>Total expenses claimed</td><td className="num">{inr(st.claimed)}</td></tr>
-     <tr><td>Less deductions <small>(cuts marked on the lines)</small></td><td className="num neg">{neg(st.deductions)}</td></tr>
+     <tr><td>Less deductions <small>(cuts marked on the lines)</small></td><td className={"num"+(Number(st.deductions)>0?" neg":"")}>{neg(st.deductions)}</td></tr>
      <tr className="sub"><td>Passed amount</td><td className="num">{inr(st.passed)}</td></tr>
      {st.adjustments.map((a:any)=><tr key={a.id}><td>{a.kind==='release'?'Add held amount released':'Less '+({advance:'advance given',qr:'paid by company QR',hold:'amount held back'} as any)[a.kind]} on {ddmmyyyy(a.date)}{a.reference?<small> ({a.reference})</small>:null}{a.kind==='hold'&&a.note?<small> · {a.note}</small>:null}
       {draft&&<button className="textbtn danger small" title="Remove" onClick={()=>window.confirm('Remove this from the sheet?'+(a.kind==='advance'?' The advance goes back to outstanding.':a.kind==='release'?' The amount goes back to held.':''))&&run(`supervisor-expenses/adjustments/${a.id}/remove`,{})}><X size={12}/></button>}</td><td className={'num'+(a.kind==='release'?'':' neg')}>{a.kind==='release'?'+ '+inr(a.amount):neg(a.amount)}</td></tr>)}
      {Number(st.qr_lines)>0&&<tr><td>Less lines marked “paid by company QR”</td><td className="num neg">{neg(st.qr_lines)}</td></tr>}
      <tr className="sub"><td>Net payable</td><td className="num">{inr(st.net)}</td></tr>
      {Number(st.round_off)!==0&&<tr><td>Rounded off</td><td className="num">{Number(st.round_off)>0?'+ '+inr(st.round_off):'− '+inr(String(-Number(st.round_off)))}</td></tr>}
-     <tr className="fs-say"><td>Payable to supervisor (say Rs.)</td><td className="num">{inr(st.payable)}</td></tr>
+     <tr className="fs-say"><td>Payable to supervisor</td><td className="num">{inr(st.payable)}</td></tr>
     </tbody></table>
     {Number(st.excess)>0&&<Note kind="warn">The advance and QR amounts taken off are {inr(st.excess)} more than the passed amount. Remove or reduce the advance adjusted.</Note>}
     {draft&&<div className="row gap mt" style={{flexWrap:'wrap'}}>

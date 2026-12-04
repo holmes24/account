@@ -1,4 +1,5 @@
 import React,{useState} from 'react';
+import {plainDetail} from './plain';
 import {FileText,Clock3,Link2,ExternalLink,Info} from 'lucide-react';
 import {api,Modal,Field,Form,shortDate,money,badge} from './lib';
 import {Checked} from './check';
@@ -26,6 +27,6 @@ export function Review({c,s,user,close,updated}:any){
  {['Approve deduction','Decline deduction'].includes(action)&&<Field full name="deduction" label="Proposal" options={c.deduction_rows.filter(d=>d.status==='Proposed').map(d=>[d.id,d.reason+' · '+money(d.amount)])}/>}
  {['Allocate payment','Confirm overpayment'].includes(action)&&<><Field name="payment" label="Recorded company payment" options={s.payments.filter(p=>p.person===c.person&&p.type!=='Employee paid').map(p=>[p.id,p.ref+' · '+p.type+' · '+money(p.unallocated)])}/><Field name="amount" type="decimal" label="Amount to allocate (₹)"/></>}
  {!['Payee','Evidence','Allocate payment'].includes(action)&&<Field full name="note" label="Decision / reason" type="textarea" required={['Confirm overpayment','Review line','Hold','Reject','Propose deduction','Correct amount','Record PCS confirmation'].includes(action)||(action==='Approve'&&!!c.flags.length)}/>}</Form>}
- <h3>Record history</h3>{c.history.map((x,i)=><div className="history" key={i}><Clock3 size={15}/><div><b>{x.event}</b> · {x.name}<small>{new Date(x.time).toLocaleString()} {x.detail&&' · '+x.detail}</small></div></div>)}</div></Modal>
+ <h3>Record history</h3>{c.history.map((x,i)=><div className="history" key={i}><Clock3 size={15}/><div><b>{x.event}</b> · {x.name}<small>{new Date(x.time).toLocaleString()} {x.detail&&' · '+plainDetail(x.detail)}</small></div></div>)}</div></Modal>
 }
 
