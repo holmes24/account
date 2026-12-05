@@ -1,4 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {plainDetail} from './plain';
 import {Plus,Trash2,Download,FileText,ArrowLeft} from 'lucide-react';
 import {api} from './lib';
 import {SnapshotCounts} from './snapshot-counts';
@@ -145,7 +146,7 @@ export function ComparisonTable({c,live=false}:any){
    <td><b>{l.label}</b><small className="block">{l.role} · {l.basis}</small></td>
    {CATS.map(x=><td key={x} className="num">{l['accepted_'+x]??'—'}</td>)}
    <td className="num"><b>{l.accepted_total??'—'}</b></td><td className="num">{[...new Set(l.payees.map(p=>p.rate))].map(r=>'₹'+r).join(' / ')}{l.payees.length>1?' × '+l.payees.length:''}</td><td className="num"><b>{inr(l.proposed)}</b></td><td>{l.remarks||''}</td></tr>
-   <tr className="explain"><td colSpan={10}>{l.payees.map(p=><span key={p.name} className="chip">{p.name}: {inr(p.amount)}{p.unrounded!==p.amount?` (from ₹${p.unrounded})`:''}</span>)}<details><summary>Source counts and calculation</summary><table className="dt"><thead><tr><th>Source</th>{CATS.map(x=><th key={x}>{x.toUpperCase()}</th>)}</tr></thead><tbody>{[['Supervisor','field'],[c.snapshot?'Scanify':'Accounts','acct']].map(([label,key])=><tr key={key}><th>{label}</th>{CATS.map(x=><td key={x}>{l[key+'_'+x]??'—'}</td>)}</tr>)}</tbody></table><ul>{l.explanation.map((e,k)=><li key={k}>{e}</li>)}{l.issues.map((e,k)=><li key={'i'+k} className="warn">{e}</li>)}</ul></details></td></tr></React.Fragment>)}</tbody></table></div>
+   <tr className="explain"><td colSpan={10}>{l.payees.map(p=><span key={p.name} className="chip">{p.name}: {inr(p.amount)}{Number(p.unrounded)!==Number(p.amount)?` (rounded from ${inr(p.unrounded)})`:''}</span>)}<details><summary>Source counts and calculation</summary><table className="dt"><thead><tr><th>Source</th>{CATS.map(x=><th key={x}>{x.toUpperCase()}</th>)}</tr></thead><tbody>{[['Supervisor','field'],[c.snapshot?'Scanify':'Accounts','acct']].map(([label,key])=><tr key={key}><th>{label}</th>{CATS.map(x=><td key={x}>{l[key+'_'+x]??'—'}</td>)}</tr>)}</tbody></table><ul>{l.explanation.map((e,k)=><li key={k}>{e}</li>)}{l.issues.map((e,k)=><li key={'i'+k} className="warn">{e}</li>)}</ul></details></td></tr></React.Fragment>)}</tbody></table></div>
  </Section>
 }
 
@@ -173,5 +174,5 @@ function Detail({id,user,back,edit,openId}:any){
  </Section>
  <ComparisonTable c={c}/>
  {fin&&<PayeeBank c={c} changed={load}/>}
- <Section title="History"><DataTable search={false} rows={c.history} cols={[{key:'time',label:'Time',render:r=>stamp(r.time)},{key:'name',label:'By'},{key:'event',label:'Action'},{key:'detail',label:'Detail'}]}/></Section></div>
+ <Section title="History"><DataTable search={false} rows={c.history} cols={[{key:'time',label:'Time',render:r=>stamp(r.time)},{key:'name',label:'By'},{key:'event',label:'Action'},{key:'detail',label:'Detail',render:r=><span className="wrapcell">{plainDetail(r.detail)}</span>}]}/></Section></div>
 }

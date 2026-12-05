@@ -325,6 +325,47 @@ def build_router(user):
     # ---- Settlement: advances register, advance / company QR adjustments, last paid expense ----
     import supervisor_settlement as ss
 
+    # ---------------- Bill photos sent by field supervisors ----------------
+    import supervisor_bills as sb
+
+    @r.get("/supervisor-expenses/bills")
+    def fs_bills(supervisor: int = 0, status: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.listing(db, u, supervisor, status)}
+
+    @r.post("/supervisor-expenses/bills")
+    async def fs_bill_upload(supervisor: int = Form(...), file: UploadFile = File(...), u=Depends(user)):
+        raw = await file.read(sb.MAX_BYTES + 1)
+        with transaction() as db:
+            return sb.upload(db, u, supervisor, file.filename, raw)
+
+    @r.get("/supervisor-expenses/bills/drafts")
+    def fs_bill_drafts(supervisor: int, u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.drafts(db, u, supervisor)}
+
+    @r.get("/supervisor-expenses/bills/{bid}/file")
+    def fs_bill_file(bid: int, u=Depends(user)):
+        from fastapi.responses import FileResponse
+        with connect() as db:
+            path, name = sb.file(db, u, bid)
+        return FileResponse(path, filename=name, content_disposition_type="inline")
+
+    @r.post("/supervisor-expenses/bills/{bid}/add")
+    def fs_bill_add(bid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.add_to_sheet(db, u, bid, p)
+
+    @r.post("/supervisor-expenses/bills/{bid}/skip")
+    def fs_bill_skip(bid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.skip(db, u, bid, p)
+
+    @r.post("/supervisor-expenses/bills/{bid}/reopen")
+    def fs_bill_reopen(bid: int, u=Depends(user)):
+        with transaction() as db:
+            return sb.reopen(db, u, bid)
+
     @r.get("/supervisor-expenses/advances")
     def fs_advances(supervisor: int = 0, open: str = "", u=Depends(user)):
         with connect() as db:
@@ -457,6 +498,12 @@ def build_router(user):
         with connect() as db:
             raw, name = se.xlsx(db, u, sheet_id)
         return _file(raw, name)
+
+    @r.get("/supervisor-expenses/{sheet_id}/print")
+    def fs_print(sheet_id: int, u=Depends(user)):
+        from fastapi.responses import HTMLResponse
+        with connect() as db:
+            return HTMLResponse(se.print_html(db, u, sheet_id))
 
     # ---------------- Bank details for wage payees ----------------
     import bank_details as bd

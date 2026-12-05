@@ -189,7 +189,7 @@ export function PayeeBank({c,changed}:any){
     {adding?.id===p.id&&<tr><td colSpan={7}><BankForm initial={{employee_name:p.name,emp_code:p.book_ref||(p.qr_emp_id?String(p.qr_emp_id):''),ulb:c.ulb,source:c.wage_type==='FE wages'?'FE':'Scanify'}}
      cancel={()=>A(null)} onSaved={async(bid:number)=>{A(null);await reloadSaved();await assign(p.id,bid)}}/></td></tr>}
    </React.Fragment>)}</tbody></table></div>
-  <p className="muted small">★ marks accounts saved or used before for this employee.{approved?' After finance transfers the money, enter each UTR (ticks the row) and press Mark paid. Paid rows lock their bank details; use Undo if a transfer is returned.':' Payments can be marked once the sheet is approved.'}</p>
+  <p className="muted small">★ marks accounts saved or used before for this employee.{approved?' After finance transfers the money, enter each UTR (ticks the row) and press Mark paid. Paid rows lock their bank details; use Cancel if a transfer is returned.':' Payments can be marked once the sheet is approved.'}</p>
   {msg&&<Note kind="warn">{msg}</Note>}
  </Section>
 }

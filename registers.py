@@ -123,7 +123,38 @@ def dashboard(db, u, start="", end="", ulb=""):
     approved = [c for c in by_stage.get("Approved", []) if c["kind"] != "Advances"]
     approved_payable = fmt(sum((Decimal(balances(db, c["id"])["payable"]) for c in approved), Decimal(0)))
     pay = [p for p in rows(db, "SELECT p.*,e.ulb FROM payment p JOIN person e ON e.id=p.person WHERE p.type!='Employee paid'") if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
+    # Wage payees and field supervisor sheets are paid outside the claim register; count them too
+    # so the overview matches what the Wages and Expenses pages show as paid.
+    def _tbl(name):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+    extra_pay = []
+    if _tbl("wage_payment"):
+        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,c.ulb FROM wage_payment w JOIN wage_comparison c ON c.id=w.comparison WHERE w.reversed IS NULL")
+                      if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
+    if _tbl("fs_payment"):
+        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,e.ulb FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet WHERE w.reversed IS NULL")
+                      if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
+    pay = pay + extra_pay
     paid_total = fmt(sum((Decimal(p["amount"]) for p in pay), Decimal(0)))
+    extra_payable = Decimal(0)
+    fs_waiting = 0
+    if _tbl("wage_payment"):
+        for c in rows(db, "SELECT id,ulb,period_from,period_to FROM wage_comparison WHERE status='Approved'"):
+            if (ulb and c["ulb"] != ulb) or not (_in(c["period_to"], start, None) and _in(c["period_from"], None, end)):
+                continue
+            owed = sum((Decimal(r[0]) for r in db.execute("SELECT p.amount FROM wage_comparison_payee p JOIN wage_comparison_line l ON l.id=p.line WHERE l.comparison=?", (c["id"],))), Decimal(0))
+            paid = sum((Decimal(r[0]) for r in db.execute("SELECT amount FROM wage_payment WHERE comparison=? AND reversed IS NULL", (c["id"],))), Decimal(0))
+            extra_payable += max(owed - paid, Decimal(0))
+    if _tbl("fs_payment"):
+        for e in rows(db, "SELECT id,ulb,status,approved_amount,period_start,period_end FROM fs_expense_sheet WHERE status IN ('Approved','Submitted')"):
+            if (ulb and e["ulb"] != ulb) or not (_in(e["period_end"], start, None) and _in(e["period_start"], None, end)):
+                continue
+            if e["status"] == "Submitted":
+                fs_waiting += 1
+                continue
+            paid = sum((Decimal(r[0]) for r in db.execute("SELECT amount FROM fs_payment WHERE sheet=? AND reversed IS NULL", (e["id"],))), Decimal(0))
+            extra_payable += max(Decimal(str(e["approved_amount"] or 0)) - paid, Decimal(0))
+    approved_payable = fmt(Decimal(approved_payable) + extra_payable)
     register = payment_register(db, u, start, end, ulb)
     unallocated = [p for p in register if p["status"] in {"Unallocated", "Partially allocated"} and p["type"] != "Advance issued"]
     advances = advance_register(db, u, "", "", ulb)
@@ -134,7 +165,7 @@ def dashboard(db, u, start="", end="", ulb=""):
     pending_pcs = sum(1 for c in comparisons if c["status"] == "Submitted" and c["pcs"]) + sum(1 for r in rosters if r["status"] == "Pending coordinator review")
     pending_sign = (sum(1 for c in comparisons if (c["status"] == "Coordinator confirmed") or (c["status"] == "Submitted" and not c["pcs"]))
                     + sum(1 for r in rosters if r["status"] == "Coordinator confirmed") + len(by_stage.get("Verified", []))
-                    + db.execute("SELECT count(*) FROM deduction WHERE status='Proposed'").fetchone()[0])
+                    + db.execute("SELECT count(*) FROM deduction WHERE status='Proposed'").fetchone()[0] + fs_waiting)
     sync_failures = db.execute("SELECT count(*) FROM scanify_job WHERE status IN ('Failed','Partially failed') AND id>(SELECT coalesce(max(id),0) FROM scanify_job WHERE status='Succeeded' AND kind=scanify_job.kind)").fetchone()[0]
     week = {}
     for p in pay:
@@ -148,7 +179,8 @@ def dashboard(db, u, start="", end="", ulb=""):
             exceptions.append(dict(kind="Overdue advance", text=f"{a['employee']}: {a['ref']} expenses were due {a['due']}", link=f"payment:{a['payment']}"))
     for c in comparisons:
         if c["status"] == "Draft" and c["blocking"]:
-            exceptions.append(dict(kind="Wage comparison blocked", text=f"WC-{c['id']:05d} {c['ulb']}: {c['blocking']} issue(s)", link=f"wage_comparison:{c['id']}"))
+            n = c["blocking"]
+            exceptions.append(dict(kind="Wage sheet needs fixing", text=f"{c['wage_type']} draft for {c['ulb']} has {n} problem{'s' if n != 1 else ''} to fix before it can be sent", link=f"wage_comparison:{c['id']}"))
     for c in by_stage.get("Recovery due", []):
         exceptions.append(dict(kind="Recovery due", text=f"FL-{c['id']:05d} {c['title']}", link=f"claim:{c['id']}"))
     recent = rows(db, "SELECT a.event,a.entity,a.entity_id,a.time,p.name FROM audit a LEFT JOIN person p ON p.id=a.actor ORDER BY a.id DESC LIMIT 12")
@@ -156,19 +188,19 @@ def dashboard(db, u, start="", end="", ulb=""):
         metrics=[
             dict(key="documents", label="Documents awaiting review", value=docs_pending, kind="count"),
             dict(key="unverified_expenses", label="Unverified expenses", value=len(unverified), amount=pending_amount(unverified), kind="count"),
-            dict(key="pending_wage", label="Pending wage comparisons", value=sum(1 for c in comparisons if c["status"] in {"Draft", "Submitted", "Coordinator confirmed"}), kind="count"),
-            dict(key="pending_pcs", label="Pending coordinator confirmations", value=pending_pcs, kind="count"),
-            dict(key="pending_sign", label="Pending Signatory approvals", value=pending_sign, kind="count"),
-            dict(key="approved_payable", label="Approved payables (not yet paid)", value=approved_payable, kind="money"),
-            dict(key="paid", label="Actual payments recorded", value=paid_total, kind="money"),
+            dict(key="pending_wage", label="Wage sheets not yet approved", value=sum(1 for c in comparisons if c["status"] in {"Draft", "Submitted", "Coordinator confirmed"}), kind="count"),
+            dict(key="pending_pcs", label="Waiting for PC confirmation", value=pending_pcs, kind="count"),
+            dict(key="pending_sign", label="Waiting for Signatory approval", value=pending_sign, kind="count"),
+            dict(key="approved_payable", label="Approved, not yet paid", value=approved_payable, kind="money"),
+            dict(key="paid", label="Paid (recorded payments)", value=paid_total, kind="money"),
             dict(key="advances", label="Outstanding advances", value=advances["totals"]["outstanding"], kind="money"),
-            dict(key="overdue", label="Overdue expense submissions", value=advances["totals"]["overdue"], kind="count"),
-            dict(key="unallocated", label="Unallocated payments", value=len(unallocated), amount=fmt(sum((Decimal(p["unallocated"]) for p in unallocated), Decimal(0))), kind="count"),
-            dict(key="sync_failures", label="Scanify synchronization failures", value=sync_failures, kind="count"),
+            dict(key="overdue", label="Advances overdue for bills", value=advances["totals"]["overdue"], kind="count"),
+            dict(key="unallocated", label="Payments not matched to a claim", value=len(unallocated), amount=fmt(sum((Decimal(p["unallocated"]) for p in unallocated), Decimal(0))), kind="count"),
+            dict(key="sync_failures", label="Scanify fetches that failed", value=sync_failures, kind="count"),
         ],
         weekly_payments=[dict(week=k, amount=fmt(v)) for k, v in sorted(week.items())[-8:]],
         exceptions=exceptions[:30], recent=recent,
-        note="Pending claims, approved payables and recorded payments are separate figures and are not added together.")
+        note="Each box is a separate figure: waiting, approved and paid amounts are never added together. Click a box to open that work.")
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +312,22 @@ def report(db, u, name, f):
         data = reg["advances"] if name == "advance-register" else [a for a in reg["advances"] if Decimal(a["outstanding"]) > 0]
         return ("Advance register" if name == "advance-register" else "Outstanding advances"), ["Reference", "Employee", "ULB", "Issued", "Amount", "Settled", "Outstanding", "Expenses due", "Expenses submitted", "Status"], \
             [[a["ref"], a["employee"], a["ulb"], a["issued"], a["amount"], a["settled"], a["outstanding"], a["due"] or "", a["expense_submitted"] or "", a["status"]] for a in data]
+    if name in {"supervisor-advances-by-pc", "supervisor-advances"}:
+        import supervisor_settlement as ss
+        items = [a for a in ss.advances(db, u, open_only=True)
+                 if (not f["ulb"] or a["ulb"] == f["ulb"]) and _in(a["date"], f["start"], f["end"])]
+        if name == "supervisor-advances":
+            return "Field supervisor advances still to adjust", ["PC", "Field supervisor", "Code", "ULB", "Given on", "Amount", "Taken off sheets", "Returned", "Still to adjust", "Reference"],                 [[a["pc_name"] or "No PC", a["supervisor_name"], a["supervisor_code"], a["ulb"], a["date"], a["amount"], a["adjusted"], a["recovered"], a["outstanding"], a["reference"]]
+                 for a in sorted(items, key=lambda x: ((x["pc_name"] or "~").lower(), x["supervisor_name"].lower(), x["date"]))]
+        by = {}
+        for a in items:
+            g = by.setdefault(a["pc_name"] or "No PC", dict(sups=set(), n=0, given=Decimal(0), left=Decimal(0), oldest=a["date"]))
+            g["sups"].add(a["supervisor"]); g["n"] += 1
+            g["given"] += Decimal(a["amount"]); g["left"] += Decimal(a["outstanding"]); g["oldest"] = min(g["oldest"], a["date"])
+        out = [[pc, len(g["sups"]), g["n"], fmt(g["given"]), fmt(g["left"]), g["oldest"]] for pc, g in sorted(by.items(), key=lambda x: -x[1]["left"])]
+        if out:
+            out.append(["Total", sum(r[1] for r in out), sum(r[2] for r in out), fmt(sum((Decimal(r[3]) for r in out), Decimal(0))), fmt(sum((Decimal(r[4]) for r in out), Decimal(0))), ""])
+        return "Field supervisor advances still to adjust, by PC", ["PC", "Supervisors", "Advances", "Amount given", "Still to adjust", "Oldest advance given on"], out
     if name in {"payment-register", "allocation-report"}:
         reg = payment_register(db, u, f["start"], f["end"], f["ulb"], f["person"])
         if name == "payment-register":
@@ -301,6 +349,7 @@ def report(db, u, name, f):
 
 REPORTS = ["ulb-wage-summary", "employee-wage-report", "field-vs-scanify", "fe-work-summary", "fe-wage-register", "expense-register",
            "category-expense-summary", "deduction-report", "fooding-roster-report", "advance-register", "outstanding-advances",
+           "supervisor-advances-by-pc", "supervisor-advances",
            "payment-register", "allocation-report", "outstanding-payables", "audit-exceptions"]
 
 

@@ -5,7 +5,7 @@
     Less advance given (19/08)          - 2,000.00
     Less paid by company QR (21/08)     - 3,000.00
     Net payable                            454.31
-    Payable, say Rs.                       454       (rounded to the nearest rupee)
+    Payable                                454.31    (exact; rounding to whole rupees is off, see ROUND_PAYABLE)
 
 Deductions are the accountant's own cuts on each amount (``details.cuts`` on a line). The Rate master
 only suggests a cut; it never changes the payable by itself.
@@ -63,9 +63,17 @@ def _inr(n):
     return "₹" + se._inr(_d(n))
 
 
+# Rounding the payable to whole rupees ("say Rs. 454/-") is switched off on 4 Dec 2026: charan wants exact
+# amounts for now and may turn it on later. Set FIELDLEDGER_ROUND_PAYABLE=1 to round half up to the rupee.
+import os
+ROUND_PAYABLE = os.environ.get("FIELDLEDGER_ROUND_PAYABLE") == "1"
+
+
 def say(n):
-    """Rupees to pay, rounded to the nearest whole rupee (half a rupee rounds up)."""
-    return _d(n).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    """Rupees to pay: exact (paise kept) unless ROUND_PAYABLE is on, then the nearest whole rupee."""
+    if ROUND_PAYABLE:
+        return _d(n).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    return _d(n)
 
 
 # ---------------- Advances register ----------------
@@ -222,7 +230,7 @@ def figures(db, s, checks, light=False):
                 hold=fmt(hold), release=fmt(release), open_holds=holds,
                 open_hold_total=fmt(sum((_d(h["left"]) for h in holds), Decimal(0))),
                 qr_lines=fmt(qr_lines), qr_entered=fmt(qr_entered), company_qr=fmt(qr_lines + qr_entered), adjustments=adj,
-                net=fmt(net), round_off=fmt(pay - net) if net > 0 else "0", payable=fmt(pay), excess=fmt(-net) if net < 0 else "0",
+                net=fmt(net), round_off=(fmt(pay - net) if pay != net else "0") if net > 0 else "0", payable=fmt(pay), excess=fmt(-net) if net < 0 else "0",
                 last_paid=last, last_notes=_notes_on_last(s, last), open_advances=open_adv,
                 open_advance_total=fmt(sum((_d(a["outstanding"]) for a in open_adv), Decimal(0))))
 
