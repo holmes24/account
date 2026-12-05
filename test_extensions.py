@@ -739,6 +739,41 @@ class BankDetails(WageComparisons):
         self.assertNotEqual(self.field.get("/api/bank-details/employees").status_code, 200, "Finance only")
 
 class ExpensePolicies(Base):
+    def test_expense_sheet_audit_and_budget(self):
+        self.confirm("auto_band_chart")
+        self.put("people", name="Sheet reviewer", role="Auditor", login="sheet-audit", password="review-only-secret")
+        reviewer = self.login("sheet-audit", "review-only-secret")
+        doc = self.upload("fixture-trip.txt", b"Fixture trip only", self.field)
+        cid = self.put("claims", client=self.field, kind="Expenses", person=self.w1, ulb="Sample Nagar Panchayat",
+                       title="Trip expenses", start="2026-08-01", end="2026-08-01", stated_total="90",
+                       lines=[dict(category="Auto", date="2026-08-01", gross="90", source=doc)])
+        path = f"/api/expense-audit/{cid}"
+        self.assertNotEqual(self.field.get(path).status_code, 200)
+        record = self.ok(reviewer.get(path))
+        self.assertEqual(record["stated_total"], "90")
+        self.ok(reviewer.post(path+"/budget", json=dict(version=record["version"], allocated="60", reference="Fixture allocation")))
+        record = self.ok(reviewer.get(path))
+        self.assertEqual(record["budget"]["remaining"], "-30")
+        url = path+"/lines/"+str(record["lines"][0]["id"])
+        body = dict(version=record["version"], decision="Accepted", passing="50", verified_km="3", source=doc, note="Verified trip distance")
+        self.assertEqual(self.ok(reviewer.post(url+"?preview=true", json=body))["eligible"], "50")
+        self.ok(reviewer.post(url, json=body))
+        self.assertNotEqual(reviewer.post(url, json=body).status_code, 200)
+        record = self.ok(reviewer.get(path))
+        self.assertEqual((record["pending"],record["projected_balance"],record["balance"]), ("40","50","90"))
+        self.assertEqual(record["budget"]["after_review"], "10")
+        self.assertEqual(reviewer.get(path+f"/evidence/{doc}").content, b"Fixture trip only")
+        self.ok(reviewer.post(url, json={**body,"version":record["version"],"decision":"Clarification requested"}))
+        record = self.ok(reviewer.get(path))
+        self.assertEqual((record["pending"],record["hold_amount"]), ("0","90"))
+        self.ok(reviewer.post(url, json={**body, "version": record["version"]}))
+        record = self.ok(reviewer.get(path))
+        did = next(d["id"] for d in record["lines"][0]["deductions"] if d["status"] == "Proposed")
+        self.ok(self.sig.post(f"/api/claims/{cid}/action", json=dict(action="Approve deduction",
+                         version=record["version"], deduction=did)))
+        record = self.ok(reviewer.get(path))
+        self.assertEqual((record["pending"],record["balance"],record["deductions"]), ("0","50","40"))
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

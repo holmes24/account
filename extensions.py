@@ -2,7 +2,7 @@
 
 Every route enforces its role checks in the backend module it calls.
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import Response
 
 from database import connect, transaction
@@ -18,6 +18,50 @@ def build_router(user):
     import scanify
     from accounts import finance, sign
     r = APIRouter(prefix="/api")
+    import expense_audit
+
+    @r.get("/expense-audit")
+    def audit_sheets(u=Depends(user)):
+        with connect() as db:
+            return expense_audit.listing(db, u)
+
+    @r.get("/expense-audit/{cid}")
+    def audit_sheet(cid: int, u=Depends(user)):
+        with connect() as db:
+            return expense_audit.detail(db, u, cid)
+
+    @r.post("/expense-audit/{cid}/budget")
+    def expense_budget(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            expense_audit.save_budget(db, u, cid, p)
+        return {"ok": True}
+
+    @r.post("/expense-audit/{cid}/lines/{lid}")
+    def audit_expense_line(cid: int, lid: int, p: dict, preview: bool=False, u=Depends(user)):
+        with transaction() as db:
+            return expense_audit.review_line(db, u, cid, lid, p, preview)
+
+    @r.get("/expense-audit/{cid}/evidence/{did}")
+    def expense_evidence(cid: int, did: int, u=Depends(user)):
+        from database import DATA
+        from fastapi.responses import FileResponse
+        expense_audit.reviewer(u)
+        with connect() as db:
+            expense_audit.sheet(db, cid)
+            doc = expense_audit.evidence(db, cid, did)
+        return FileResponse(DATA/"files"/doc["digest"], filename=doc["name"])
+
+    @r.post("/expense-audit/{cid}/evidence")
+    async def attach_audit_evidence(cid: int, version: int=Form(...), file: UploadFile=File(...), u=Depends(user)):
+        from intake import MAX_BYTES, enqueue
+        expense_audit.reviewer(u)
+        raw = await file.read(MAX_BYTES+1)
+        with transaction() as db:
+            expense_audit.editable(db, u, cid, {"version": version})
+            did, _ = enqueue(db, file.filename or "evidence", raw, u["id"], "Expense audit")
+            db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)", (cid, did))
+            expense_audit.record_change(db, u, cid, "Attached expense audit evidence", f"Document {did}")
+        return {"id": did}
 
     # ---------------- Integrations ----------------
     @r.get("/integrations/scanify")

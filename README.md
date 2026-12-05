@@ -17,7 +17,7 @@ Navigation is grouped as **Overview** (dashboard), **Operations** (Document inbo
 - **Scanify (read-only).** Configure under **Integrations**; see [docs/API_CONFIGURATION.md](docs/API_CONFIGURATION.md). The token stays on the server. Background jobs store immutable snapshots; Excel import is the fallback. Live access is untested; only mocks were used.
 - **Wage comparison.** Field counts vs a Scanify snapshot or Accounts workbook, lower count per H/S/L/D/M, Accounts rates, per-payee half-up rounding, unique plates, coordinator then Signatory approval, Excel/PDF. Approval is not payment.
 - **Rate master.** Dated expense policies (petrol, car, auto chart, water, room accessories, fooding). Only Signatory-confirmed policies apply. Expense lines can be verified against them, with proposed (not automatic) deductions and duplicate-bill checks.
-- **Registers and reports.** Advance register (7-day due date, overdue, no salary deduction), payment allocation and payables, dashboard from live data, 15 filtered Excel/PDF reports, audit log, read-only **Auditor** role.
+- **Registers and reports.** Advance register (7-day due date, overdue, no salary deduction), payment allocation and payables, dashboard from live data, 15 filtered Excel/PDF reports, audit log, **Auditor** access to expense review and reporting.
 
 Guides: [User guide](docs/USER_GUIDE.md) · [Business rules](docs/BUSINESS_RULES.md) · [QA report](docs/QA_REPORT.md) · [Limitations and external dependencies](docs/LIMITATIONS.md). Environment variable names are in `.env.example`; FieldLedger does not load `.env` itself.
 

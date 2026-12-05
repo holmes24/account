@@ -87,11 +87,20 @@ def sheet_data(raw,ext):
         return result
     finally: w.close()
 
+def expense_date(value):
+    for pattern in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(value, pattern).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
 def parse_sheets(raw,ext):
     preview=[]; candidates=[]
     for title,table in sheet_data(raw,ext):
         data=[[cell(x) for x in row] for row in table]
-        headers={}; mode=""; dates={}; expense_labels=""
+        headers={}; mode=""; dates={}; descriptions={}; expense_columns={}; last_date=""
         for idx,row in enumerate(data,1):
             nonempty=[v for v in row if v]
             if not nonempty: continue
@@ -102,10 +111,22 @@ def parse_sheets(raw,ext):
                 headers={v:i for i,v in enumerate(labels) if v and v not in {"bank","narration"}}
                 mode="Fooding" if "payable total" in labels else "Wages"
                 continue
-            if any(v.startswith("date ") for v in labels) and "total" in labels:
-                dates={j:v for j,v in enumerate(row) if re.fullmatch(r"\d{4}-\d{2}-\d{2}",v)}
+            if any(v == "date" or v.startswith("date ") for v in labels) and "total" in labels and any(expense_date(v) for v in row):
+                dates={j:expense_date(v) for j,v in enumerate(row) if expense_date(v)}
                 mode="Expenses"
                 continue
+            if "date" in labels and any(v in ("description","descriptions") for v in labels):
+                categories = {"petrol":"Petrol","xerox":"Xerox","travellingexp":"Travel","travelingexp":"Travel",
+                    "waterbottle":"Water bottle","watercan":"Water can","training":"Training","traning":"Training",
+                    "courier":"Courier","auto":"Auto","mattress":"Mattress","stationery":"Stationery",
+                    "roomaccessories":"Room accessories","otherexp":"Other","roomhotelexp":"Hotel / room rent","foodexp":"Food expenses"}
+                expense_columns = {j:categories[k] for j,v in enumerate(labels)
+                                   if (k:=re.sub("[^a-z]", "", v)) in categories}
+                if expense_columns:
+                    headers={v:j for j,v in enumerate(labels) if v}
+                    mode="Expense rows"
+                    last_date=""
+                    continue
             def val(label):
                 pos=headers.get(label,-1)
                 return row[pos] if 0<=pos<len(row) else ""
@@ -126,12 +147,31 @@ def parse_sheets(raw,ext):
                         if not looks_amount(value) or calculated!=Decimal(value):
                             entry["notice"]="Meal extensions differ from the source payable or the payable is missing. Review deductions and workbook formulas."
                 candidates.append(entry)
+            elif mode=="Expense rows":
+                raw_date=val("date")
+                description=val("descriptions") or val("description")
+                if any(v.startswith(("total","balance","balense","advance","signature")) for v in (raw_date.lower(),description.lower())):
+                    mode=""
+                    continue
+                if raw_date:
+                    last_date=expense_date(raw_date)
+                if description or raw_date:
+                    for j,cat in expense_columns.items():
+                        if j<len(row) and looks_amount(row[j]) and Decimal(row[j])>0:
+                            candidates.append(dict(kind="Expenses",category=cat,description=description,date=last_date,
+                                                   amount=row[j],locator=f"{loc}, column {j+1}"))
             elif mode=="Expenses":
                 category=next((v for v in row[:3] if v and v!=":"),"")
-                if not category or "total" in category.lower(): continue
+                if any(v.startswith("total") for v in labels[:4]):
+                    mode=""
+                    continue
+                if category.lower().startswith("details of expenses"):
+                    descriptions={j:row[j] for j in dates if j<len(row)}
+                    continue
+                if not category or category.lower().startswith("remark"): continue
                 for j,when in dates.items():
                     if j<len(row) and looks_amount(row[j]) and Decimal(row[j])>0:
-                        candidates.append(dict(kind="Expenses",category=category,description=category,date=when,amount=row[j],locator=f"{loc}, column {j+1}"))
+                        candidates.append(dict(kind="Expenses",category=category,description=descriptions.get(j) or category,date=when,amount=row[j],locator=f"{loc}, column {j+1}"))
             elif "amount" in labels and "description" in labels:
                 headers={v:i for i,v in enumerate(labels)}; mode="Generic"
             elif mode=="Generic" and looks_amount(val("amount")):

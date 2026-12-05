@@ -113,6 +113,8 @@ def init():
         db.executescript(COMPARISON_SCHEMA)
         from expense_policies import SCHEMA as POLICY_SCHEMA
         db.executescript(POLICY_SCHEMA)
+        from expense_audit import SCHEMA as EXPENSE_AUDIT_SCHEMA
+        db.executescript(EXPENSE_AUDIT_SCHEMA)
         from intake_review import SCHEMA as REVIEW_SCHEMA
         db.executescript(REVIEW_SCHEMA)
         from bank_details import migrate as bank_migrate
