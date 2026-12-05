@@ -17,7 +17,7 @@ Navigation is grouped as **Overview** (dashboard), **Operations** (Document inbo
 - **Scanify (read-only).** Configure under **Integrations**; see [docs/API_CONFIGURATION.md](docs/API_CONFIGURATION.md). The token stays on the server. Background jobs store immutable snapshots; Excel import is the fallback. Live access is untested; only mocks were used.
 - **Wage comparison.** Field counts vs a Scanify snapshot or Accounts workbook, lower count per H/S/L/D/M, Accounts rates, per-payee half-up rounding, unique plates, coordinator then Signatory approval, Excel/PDF. Approval is not payment.
 - **Rate master.** Dated expense policies (petrol, car, auto chart, water, room accessories, fooding). Only Signatory-confirmed policies apply. Expense lines can be verified against them, with proposed (not automatic) deductions and duplicate-bill checks.
-- **Registers and reports.** Advance register (7-day due date, overdue, no salary deduction), payment allocation and payables, dashboard from live data, 15 filtered Excel/PDF reports, audit log, read-only **Auditor** role.
+- **Registers and reports.** Advance register (7-day due date, overdue, no salary deduction), payment allocation and payables, dashboard from live data, 15 filtered Excel/PDF reports, audit log, **Auditor** access to expense review and reporting.
 
 Guides: [User guide](docs/USER_GUIDE.md) · [Business rules](docs/BUSINESS_RULES.md) · [QA report](docs/QA_REPORT.md) · [Limitations and external dependencies](docs/LIMITATIONS.md). Environment variable names are in `.env.example`; FieldLedger does not load `.env` itself.
 
@@ -128,3 +128,19 @@ A person links to a PCS and separately to one or more verified beneficiaries. A 
 
 This install is intended for a local Accounts pilot. Shared field access needs an authenticated HTTPS deployment and a backup owner. Direct provider delivery and site-specific SOP exceptions require validation with the organization's own accounts and approved policies.
 
+
+## Moving to another computer (with the current data)
+
+The repository carries a copy of the working data in `data-snapshot/`: logins, ULBs, PCs,
+field supervisors, rate master, wage and expense sheets and uploaded files. Active sign-ins
+and the Scanify connection key are not included.
+
+1. Clone or download this repository.
+2. Set up Python and `.venv` as described above (`pip install -r requirements.txt`).
+3. Double-click **Restore data snapshot.cmd**. It copies the snapshot into `data\`
+   (it refuses if `data\accounts.sqlite3` already exists, so nothing is overwritten).
+4. Double-click **Start FieldLedger.cmd** and open http://127.0.0.1:8784.
+5. Sign in with your usual login, then enter the Scanify key again under Integrations.
+
+To refresh the snapshot from the live data, stop the server and copy `data\accounts.sqlite3`
+and `data\files` into `data-snapshot\`.

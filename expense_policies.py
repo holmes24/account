@@ -154,6 +154,27 @@ def create(db, u, p):
     return pid
 
 
+def revise(db, u, pid, p):
+    """Change a rule's values. A rule awaiting confirmation is corrected in place; a confirmed rule is never
+    overwritten: the change becomes a new version, awaiting confirmation, from the date given."""
+    finance(u)
+    pol = one(db, "SELECT * FROM policy WHERE id=?", (pid,))
+    params = p.get("params")
+    _validate_params(pol["code"], params)
+    note = clean(p.get("note"), 1000)
+    if pol["status"] == "Pending confirmation":
+        require(json.loads(pol["params"]) != params or p.get("effective_from"), "Nothing changed.")
+        start = day(p["effective_from"]) if p.get("effective_from") else pol["effective_from"]
+        db.execute("UPDATE policy SET params=?,effective_from=? WHERE id=?", (json.dumps(params), start, pid))
+        audit(db, u["id"], "Edited policy awaiting confirmation", "policy", pid, json.dumps(dict(before=json.loads(pol["params"]), after=params, note=note))[:4000])
+        return pid
+    require(pol["status"] == "Confirmed", "Only a confirmed rule or one awaiting confirmation can be changed.")
+    require(p.get("effective_from"), "Enter the date the new values start.")
+    require(note, "Say where the new values come from (memo, chart or who approved).")
+    return create(db, u, dict(code=pol["code"], params=params, effective_from=p["effective_from"],
+                              requires_authorization=pol["requires_authorization"], source_note=f"Revision of rule #{pid}: {note}"))
+
+
 def decide(db, u, pid, p):
     sign(u)
     pol = one(db, "SELECT * FROM policy WHERE id=?", (pid,))
@@ -182,9 +203,14 @@ def decide(db, u, pid, p):
     return pid
 
 
-def active(db, code, when):
+def active(db, code, when, provisional=False):
+    """The confirmed policy in force on a date. With provisional=True, fall back to the newest policy still awaiting
+    confirmation, so screens that only flag (never deduct) can warn before a Signatory confirms the rules."""
     r = db.execute("SELECT * FROM policy WHERE code=? AND status IN ('Confirmed','Retired') AND effective_from<=? AND (effective_to IS NULL OR effective_to>=?) ORDER BY effective_from DESC,id DESC LIMIT 1",
                    (code, when, when)).fetchone()
+    if not r and provisional:
+        r = db.execute("SELECT * FROM policy WHERE code=? AND status='Pending confirmation' AND coalesce(effective_from,'')<=? ORDER BY coalesce(effective_from,'') DESC,id DESC LIMIT 1",
+                       (code, when)).fetchone()
     if not r:
         return None
     r = dict(r)
@@ -202,7 +228,7 @@ def _dec(value):
     return amount(value)
 
 
-def evaluate(db, line):
+def evaluate(db, line, provisional=False):
     """Return the policy result for one expense line. No data is written."""
     when = day(line.get("date"))
     claimed = amount(line.get("claimed") or "0")
@@ -217,7 +243,9 @@ def evaluate(db, line):
         out["manual_review"] = True
         out["explanation"].append("No automatic rule for this category. Accounts verifies the bill and records any deduction with a reason.")
         return out
-    pol = active(db, code, when)
+    pol = active(db, code, when, provisional)
+    if pol and pol["status"] == "Pending confirmation":
+        out["provisional"] = True
     if not pol:
         pending = db.execute("SELECT 1 FROM policy WHERE code=? AND status='Pending confirmation'", (code,)).fetchone()
         out["manual_review"] = True

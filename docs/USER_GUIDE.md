@@ -48,4 +48,12 @@ Create a Monday–Sunday roster, or open last week's and select **Prepare next w
 
 ## 9. Reports and audit
 
-**Reports → Report centre** has 15 reports with ULB, employee, coordinator, date and status filters, exported as Excel or PDF. **Administration → Audit log** lists every important action. The **Auditor** role can read registers, reports and the audit log but cannot change anything.
+**Reports → Report centre** has 15 reports with ULB, employee, coordinator, date and status filters, exported as Excel or PDF. **Administration → Audit log** lists every important action. The **Auditor** role can read registers, reports and the audit log and can record allocations, attach evidence and review individual expense lines under **Expenses → Expense audit**. The Signatory decides proposed deductions.
+
+## 10. Field supervisor expenses: cash, paying early and late bills
+
+**Expenses → Supervisor expenses**, open a sheet.
+
+* **How paid.** Under *Approval and payment → Record a payment*, choose **Bank transfer**, **Cash** or **UPI / QR**. Only a bank transfer needs the supervisor's bank account and the UTR. Cash takes an optional voucher number; UPI takes an optional UPI reference. A reference can be used only once. *Pay supervisors* lists and exports every payment with how it was paid. Payments recorded before this change are bank transfers.
+* **Pay now, before approval.** On a draft sheet or one waiting for approval, press **Pay now, before approval**, choose cash, UPI or bank, and the amount. It is kept as an advance and taken off this sheet at once, so the Settlement shows *Less paid now*, the Signatory approves only what is left, and the advances list shows it as *Paid now*. A wrong entry can be cancelled (with the reason) until the sheet is approved.
+* **Bills that come later.** In the **Bill** column of a line, press **Bill to come** (add a note if you like). The sheet can still be approved and paid. When the bill arrives, press **Attach bill** on the line, or **Attach a bill to the sheet** below the lines, even after approval or payment. The line then shows *Bill received*. Attaching never changes an amount; it is written in the sheet's history. **Paper bill received** closes a line without a photo, and **Not coming** (with the reason) stops waiting. *Bills still to come*, on the Supervisor expenses page, lists every line still waiting.

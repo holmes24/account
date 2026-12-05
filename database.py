@@ -113,10 +113,16 @@ def init():
         db.executescript(COMPARISON_SCHEMA)
         from expense_policies import SCHEMA as POLICY_SCHEMA
         db.executescript(POLICY_SCHEMA)
+        from expense_audit import SCHEMA as EXPENSE_AUDIT_SCHEMA
+        db.executescript(EXPENSE_AUDIT_SCHEMA)
         from intake_review import SCHEMA as REVIEW_SCHEMA
         db.executescript(REVIEW_SCHEMA)
         from bank_details import migrate as bank_migrate
         bank_migrate(db)
+        from supervisor_expenses import migrate as supervisor_migrate
+        supervisor_migrate(db)
+        from supervisor_bills import migrate as bills_migrate
+        bills_migrate(db)
         db.execute("PRAGMA user_version=8")
         db.execute("UPDATE document SET status='Queued' WHERE status='Reading'")
     (DATA/"files").mkdir(exist_ok=True)

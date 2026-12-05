@@ -74,6 +74,10 @@ def create_claim(db,u,p):
     require(0<len(items)<=200,"Add between 1 and 200 lines.")
     ident=insert(db,"claim",kind=kind,person=person["id"],pcs=pcs,ulb=ulb,beneficiary=p.get("beneficiary") or None,start=start,end=end,title=title,stage="Submitted",creator=u["id"],created=now())
     save_header(db,ident,person,ulb,start,end,pcs,p.get("submitted"))
+    if kind == "Expenses":
+        stated = p.get("stated_total")
+        insert(db, "expense_submission", claim=ident,
+               stated_total=fmt(amount(stated)) if stated not in (None, "") else None, contact=clean(p.get("contact"), 100))
     for item in items: add_line(db,u,ident,item,start,end,ulb,kind)
     for did in p.get("documents",[]):
         allow_doc(db,u,did)
@@ -237,6 +241,11 @@ def claim_action(db,u,cid,p):
             finance(u); require(open_stage,"This record is closed.")
             if action=="Verify": require(c["stage"]=="Submitted","Submit or resume the record before verification.")
             if action=="Approve":
+                if c["kind"] == "Expenses":
+                    budget = db.execute("SELECT allocated FROM expense_budget WHERE claim=?", (cid,)).fetchone()
+                    if budget:
+                        require(all(line.get("review") for line in c["lines"]), "Review each expense line against the recorded allocation.")
+                        require(Decimal(c["approved_net"]) <= Decimal(budget[0]), "Passing expenses exceed the sheet budget. Resolve the difference before approval.")
                 require(all((line["review"] or {}).get("decision") not in {"On hold","Clarification requested"} for line in c["lines"]),"Resolve held or unclear lines before authorizing this submission.")
                 require(Decimal(c["approved_net"])>0,"No positive amount remains to authorize.")
                 sign(u); require(c["stage"]=="Verified","Accounts verification is required.")

@@ -34,7 +34,7 @@ Reference policies load as *Pending confirmation* and are not used until confirm
 
 ## Product limitations
 
-- Roles are FS, LS, LSS, PCS, Field staff, Accounts, Signatory and the new read-only Auditor. "Payment Operator" and "Reviewer" from the brief are covered by the Accounts role; there are no separate roles for them.
+- Roles are FS, LS, LSS, PCS, Field staff, Accounts, Signatory and Auditor (expense review and read access to reports). "Payment Operator" and "Reviewer" from the brief are covered by the Accounts role; there are no separate roles for them.
 - A few older screens still use the browser's `prompt()` dialog for a short note (3 places).
 - Date pickers use the browser's native control, whose display format follows the Windows locale; all tables and exports show DD/MM/YYYY.
 - Document confidence is a heuristic by extraction method (spreadsheet High, digital text Medium, OCR/model Low), not a per-field model score.

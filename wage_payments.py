@@ -193,6 +193,8 @@ def _read_sheet(raw):
     for row in sheet.iter_rows(values_only=True):
         cells = ["" if v is None else v for v in row]
         if head is None:
+            require("SHEET ID" not in [str(c).strip().upper() for c in cells],
+                    "This is a field supervisor expenses bank sheet. Upload it under Expenses > Pay supervisors.")
             if "PAYEE ID" in [str(c).strip().upper() for c in cells]:
                 head = [str(c).strip().upper() for c in cells]
             continue

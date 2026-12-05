@@ -2,7 +2,7 @@
 
 Every route enforces its role checks in the backend module it calls.
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import Response
 
 from database import connect, transaction
@@ -18,6 +18,50 @@ def build_router(user):
     import scanify
     from accounts import finance, sign
     r = APIRouter(prefix="/api")
+    import expense_audit
+
+    @r.get("/expense-audit")
+    def audit_sheets(u=Depends(user)):
+        with connect() as db:
+            return expense_audit.listing(db, u)
+
+    @r.get("/expense-audit/{cid}")
+    def audit_sheet(cid: int, u=Depends(user)):
+        with connect() as db:
+            return expense_audit.detail(db, u, cid)
+
+    @r.post("/expense-audit/{cid}/budget")
+    def expense_budget(cid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            expense_audit.save_budget(db, u, cid, p)
+        return {"ok": True}
+
+    @r.post("/expense-audit/{cid}/lines/{lid}")
+    def audit_expense_line(cid: int, lid: int, p: dict, preview: bool=False, u=Depends(user)):
+        with transaction() as db:
+            return expense_audit.review_line(db, u, cid, lid, p, preview)
+
+    @r.get("/expense-audit/{cid}/evidence/{did}")
+    def expense_evidence(cid: int, did: int, u=Depends(user)):
+        from database import DATA
+        from fastapi.responses import FileResponse
+        expense_audit.reviewer(u)
+        with connect() as db:
+            expense_audit.sheet(db, cid)
+            doc = expense_audit.evidence(db, cid, did)
+        return FileResponse(DATA/"files"/doc["digest"], filename=doc["name"])
+
+    @r.post("/expense-audit/{cid}/evidence")
+    async def attach_audit_evidence(cid: int, version: int=Form(...), file: UploadFile=File(...), u=Depends(user)):
+        from intake import MAX_BYTES, enqueue
+        expense_audit.reviewer(u)
+        raw = await file.read(MAX_BYTES+1)
+        with transaction() as db:
+            expense_audit.editable(db, u, cid, {"version": version})
+            did, _ = enqueue(db, file.filename or "evidence", raw, u["id"], "Expense audit")
+            db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?)", (cid, did))
+            expense_audit.record_change(db, u, cid, "Attached expense audit evidence", f"Document {did}")
+        return {"id": did}
 
     # ---------------- Integrations ----------------
     @r.get("/integrations/scanify")
@@ -190,6 +234,305 @@ def build_router(user):
             raw, c = wc.pdf(db, u, cid)
         return _file(raw, f"Wage-comparison-WC{cid:05d}.pdf", "application/pdf")
 
+    # ---------------- Field supervisor expenses (entered by hand) ----------------
+    import supervisor_expenses as se
+
+    @r.get("/supervisor-expenses/options")
+    def fs_options(u=Depends(user)):
+        with connect() as db:
+            return se.pick_lists(db, u)
+
+    @r.get("/supervisor-expenses/supervisors")
+    def fs_supervisors(archived: bool = False, u=Depends(user)):
+        with connect() as db:
+            return {"items": se.supervisors(db, u, archived)}
+
+    @r.post("/supervisor-expenses/supervisors")
+    def fs_new_supervisor(p: dict, u=Depends(user)):
+        with transaction() as db:
+            sid = se.create_supervisor(db, u, p)
+            s = db.execute("SELECT code,person FROM fs_supervisor WHERE id=?", (sid,)).fetchone()
+            return {"id": sid, "person": s["person"], "code": s["code"]}
+
+    @r.post("/supervisor-expenses/resolve")
+    def fs_resolve(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.resolve(db, u, p)
+
+    @r.get("/supervisor-expenses/pcs")
+    def fs_pcs(archived: bool = False, u=Depends(user)):
+        with connect() as db:
+            return {"items": se.pcs(db, u, archived)}
+
+    @r.post("/supervisor-expenses/pcs")
+    def fs_new_pc(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.create_pc(db, u, p)
+
+    @r.post("/supervisor-expenses/pcs/{pid}")
+    def fs_edit_pc(pid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.update_pc(db, u, pid, p)
+
+    @r.post("/supervisor-expenses/supervisors/{sid}")
+    def fs_edit_supervisor(sid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": se.update_supervisor(db, u, sid, p)}
+
+    @r.get("/supervisor-expenses/find")
+    def fs_find(supervisor: int, start: str, end: str, u=Depends(user)):
+        from database import day
+        with connect() as db:
+            return {"sheet": se.find_sheet(db, u, supervisor, day(start), day(end)), "overlaps": se.overlapping(db, supervisor, day(start), day(end))}
+
+    @r.get("/supervisor-expenses/uploads")
+    def fs_uploads(sheet: int = 0, u=Depends(user)):
+        with connect() as db:
+            return {"items": se.uploads(db, u, sheet or None)}
+
+    @r.post("/supervisor-expenses/uploads")
+    async def fs_upload(supervisor: int = Form(...), period_start: str = Form(...), period_end: str = Form(...),
+                        file: UploadFile = File(...), u=Depends(user)):
+        from intake import MAX_BYTES
+        raw = await file.read(MAX_BYTES + 1)
+        from database import require
+        require(len(raw) <= MAX_BYTES, "The file is too large.")
+        with transaction() as db:
+            return {"id": se.upload_sheet(db, u, supervisor, period_start, period_end, file.filename or "supervisor-sheet.xlsx", raw)}
+
+    @r.get("/supervisor-expenses/uploads/{uid}")
+    def fs_upload_detail(uid: int, u=Depends(user)):
+        with connect() as db:
+            return se.upload_detail(db, u, uid)
+
+    @r.get("/supervisor-expenses/uploads/{uid}/file")
+    def fs_upload_file(uid: int, u=Depends(user)):
+        from fastapi.responses import FileResponse
+        with connect() as db:
+            path, name = se.upload_file(db, u, uid)
+        return FileResponse(path, filename=name)
+
+    @r.post("/supervisor-expenses/uploads/{uid}/decide")
+    def fs_upload_decide(uid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.decide(db, u, uid, p)
+
+    @r.post("/supervisor-expenses/uploads/{uid}/recompare")
+    def fs_upload_recompare(uid: int, u=Depends(user)):
+        with transaction() as db:
+            return se.recompare(db, u, uid)
+
+    # ---- Settlement: advances register, advance / company QR adjustments, last paid expense ----
+    import supervisor_settlement as ss
+
+    # ---------------- Bill photos sent by field supervisors ----------------
+    import supervisor_bills as sb
+
+    @r.get("/supervisor-expenses/bills")
+    def fs_bills(supervisor: int = 0, status: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.listing(db, u, supervisor, status)}
+
+    @r.post("/supervisor-expenses/bills")
+    async def fs_bill_upload(supervisor: int = Form(...), file: UploadFile = File(...), u=Depends(user)):
+        raw = await file.read(sb.MAX_BYTES + 1)
+        with transaction() as db:
+            return sb.upload(db, u, supervisor, file.filename, raw)
+
+    @r.get("/supervisor-expenses/bills/drafts")
+    def fs_bill_drafts(supervisor: int, u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.drafts(db, u, supervisor)}
+
+    @r.get("/supervisor-expenses/bills/{bid}/file")
+    def fs_bill_file(bid: int, u=Depends(user)):
+        from fastapi.responses import FileResponse
+        with connect() as db:
+            path, name = sb.file(db, u, bid)
+        return FileResponse(path, filename=name, content_disposition_type="inline")
+
+    @r.post("/supervisor-expenses/bills/{bid}/add")
+    def fs_bill_add(bid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.add_to_sheet(db, u, bid, p)
+
+    @r.post("/supervisor-expenses/bills/{bid}/skip")
+    def fs_bill_skip(bid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.skip(db, u, bid, p)
+
+    @r.post("/supervisor-expenses/bills/{bid}/reopen")
+    def fs_bill_reopen(bid: int, u=Depends(user)):
+        with transaction() as db:
+            return sb.reopen(db, u, bid)
+
+    # Bills that arrive later: "bill to come" on a line, and photos attached at any step (amounts never change).
+    @r.get("/supervisor-expenses/bills-due")
+    def fs_bills_due(supervisor: int = 0, u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.waiting(db, u, supervisor)}
+
+    @r.post("/supervisor-expenses/lines/{line_id}/bill")
+    def fs_line_bill(line_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.set_line_bill(db, u, line_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/attach-bill")
+    async def fs_attach_bill(sheet_id: int, line: int = Form(0), file: UploadFile = File(...), u=Depends(user)):
+        raw = await file.read(sb.MAX_BYTES + 1)
+        with transaction() as db:
+            return sb.attach(db, u, sheet_id, line or None, file.filename, raw)
+
+    # Pay now: pay before the sheet is approved (kept as an advance taken off the sheet at once).
+    @r.post("/supervisor-expenses/{sheet_id}/pay-now")
+    def fs_pay_now(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.pay_now(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/advances/{aid}/undo-pay-now")
+    def fs_undo_pay_now(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.undo_pay_now(db, u, aid, p)
+
+    @r.get("/supervisor-expenses/advances")
+    def fs_advances(supervisor: int = 0, open: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": ss.advances(db, u, supervisor or None, open == "1")}
+
+    @r.post("/supervisor-expenses/advances")
+    def fs_new_advance(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.add_advance(db, u, p)
+
+    @r.post("/supervisor-expenses/advances/{aid}/cancel")
+    def fs_cancel_advance(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.cancel_advance(db, u, aid, p)
+
+    @r.post("/supervisor-expenses/advances/{aid}/return")
+    def fs_return_advance(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.recover_advance(db, u, aid, p)
+
+    @r.post("/supervisor-expenses/adjustments/{jid}/remove")
+    def fs_remove_adjustment(jid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.remove_adjustment(db, u, jid, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/adjust")
+    def fs_adjust(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.add_adjustment(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/last-paid")
+    def fs_last_paid(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.set_last_paid(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/uploads/{uid}/settle")
+    def fs_upload_settle(uid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.settle(db, u, uid, p)
+
+    # ---- Approval and payment of supervisor sheets (same flow as wages) ----
+    import supervisor_payments as sp
+
+    @r.get("/supervisor-payments")
+    def fs_pay_list(start: str = "", end: str = "", search: str = "", pc: str = "", reversed: str = "", mode: str = "", u=Depends(user)):
+        with connect() as db:
+            return sp.listing(db, u, start, end, search, pc, reversed == "1", mode)
+
+    @r.get("/supervisor-payments/xlsx")
+    def fs_pay_xlsx(start: str = "", end: str = "", search: str = "", pc: str = "", mode: str = "", u=Depends(user)):
+        with connect() as db:
+            raw = sp.xlsx(db, u, start=start, end=end, search=search, pc=pc, mode=mode)
+        return _file(raw, "Paid-supervisor-expenses.xlsx")
+
+    @r.get("/supervisor-payments/counts")
+    def fs_pay_counts(u=Depends(user)):
+        with connect() as db:
+            return sp.counts(db, u)
+
+    @r.post("/supervisor-payments")
+    def fs_pay(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sp.mark_paid(db, u, p)
+
+    @r.post("/supervisor-payments/import")
+    def fs_pay_import(p: dict, u=Depends(user)):
+        commit = bool(p.get("commit"))
+        with (transaction() if commit else connect()) as db:
+            return sp.import_preview(db, u, p.get("document"), p.get("paid_on") or "", p.get("paid_from") or "", commit)
+
+    @r.get("/supervisor-payments/bank-sheet")
+    def fs_period_sheet(start: str, end: str, paid_from: str = "", remark: str = "", rows: str = "unpaid", u=Depends(user)):
+        with transaction() as db:
+            raw = sp.period_sheet(db, u, start, end, paid_from, remark, rows != "all")
+        return _file(raw, f"Supervisor-bank-payments-{start}-to-{end}.xlsx")
+
+    @r.post("/supervisor-payments/{wid}/reverse")
+    def fs_pay_reverse(wid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": sp.reverse(db, u, wid, p)}
+
+    @r.get("/supervisor-expenses")
+    def fs_list(search: str = "", pc: str = "", supervisor: str = "", u=Depends(user)):
+        with connect() as db:
+            return {"items": se.listing(db, u, search, pc, supervisor)}
+
+    @r.post("/supervisor-expenses")
+    def fs_add_bill(p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.add_bill(db, u, p)
+
+    @r.get("/supervisor-expenses/{sheet_id}")
+    def fs_detail(sheet_id: int, u=Depends(user)):
+        with connect() as db:
+            return se.detail(db, u, sheet_id)
+
+    @r.post("/supervisor-expenses/{sheet_id}")
+    def fs_edit(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.edit_sheet(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/action")
+    def fs_action(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sp.action(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/bank")
+    def fs_bank(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sp.set_bank(db, u, sheet_id, p)
+
+    @r.get("/supervisor-expenses/{sheet_id}/bank-sheet")
+    def fs_bank_sheet(sheet_id: int, paid_from: str = "", remark: str = "", u=Depends(user)):
+        with transaction() as db:
+            raw, name = sp.bank_sheet(db, u, sheet_id, paid_from, remark)
+        return _file(raw, name)
+
+    @r.post("/supervisor-expenses/{sheet_id}/merge")
+    def fs_merge(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.merge_sheets(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/delete")
+    def fs_delete(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return se.delete_sheet(db, u, sheet_id, p)
+
+    @r.get("/supervisor-expenses/{sheet_id}/xlsx")
+    def fs_xlsx(sheet_id: int, u=Depends(user)):
+        with connect() as db:
+            raw, name = se.xlsx(db, u, sheet_id)
+        return _file(raw, name)
+
+    @r.get("/supervisor-expenses/{sheet_id}/print")
+    def fs_print(sheet_id: int, u=Depends(user)):
+        from fastapi.responses import HTMLResponse
+        with connect() as db:
+            return HTMLResponse(se.print_html(db, u, sheet_id))
+
     # ---------------- Bank details for wage payees ----------------
     import bank_details as bd
 
@@ -305,6 +648,11 @@ def build_router(user):
             if p.get("load_reference"):
                 return {"ids": ep.load_reference(db, u)}
             return {"id": ep.create(db, u, p)}
+
+    @r.post("/policies/{pid}/edit")
+    def policy_edit(pid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return {"id": ep.revise(db, u, pid, p)}
 
     @r.post("/policies/{pid}")
     def policy_decide(pid: int, p: dict, u=Depends(user)):
