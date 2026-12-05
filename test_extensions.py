@@ -1268,6 +1268,75 @@ class SupervisorExpenses(Base):
         self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}&open=1"))["items"], [])
         self.assertEqual(self.acct.post(f"/api/supervisor-expenses/adjustments/{hold['adjustment']}/remove", json={}).status_code, 400, "An approved sheet's hold stays")
 
+    def test_cash_upi_cheque_payments_pay_now_statement_and_late_bills(self):
+        mk = lambda sup, a, b, lines: self.ok(self.acct.post("/api/supervisor-expenses", json=dict(
+            **(dict(supervisor=sup) if sup else dict(new_supervisor=dict(name="Mode Sup", pc_name="Mode PC"))), period_start=a, period_end=b, lines=lines)))["id"]
+        line = lambda d, amt, **x: dict(date=d, description="Hotel", amounts={"Hotel / Lodge": amt}, **x)
+        first = mk(None, "2026-10-01", "2026-10-05", [line("2026-10-02", "1000", details=dict(bill_pending=True, bill_note="hotel to send bill")),
+                                                       dict(date="2026-10-03", description="Copies", amounts={"Xerox": "40"})])
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))
+        sup = s["supervisor"]
+        self.assertEqual((s["lines"][0]["details"]["bill_pending"], s["bills_awaited"]), (True, 1))
+        # Pay now, settle later: money given before the sheet is an advance of kind "Paid before bill".
+        self.assertIn("what was paid for", self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-10-02", amount="600", kind="Paid before bill")).json()["detail"])
+        self.assertIn("UPI transaction ID", self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-10-02", amount="600", mode="UPI")).json()["detail"])
+        paid_now = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-10-02", amount="600", kind="Paid before bill",
+                                                                                       mode="UPI", reference="UPI998877", note="Hotel at Panvel, paid on the spot")))["id"]
+        cash_adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-09-01", amount="300", mode="Cash")))["id"]
+        items = {a["id"]: a for a in self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}"))["items"]}
+        self.assertEqual((items[paid_now]["kind"], items[paid_now]["mode"], items[cash_adv]["mode"]), ("Paid before bill", "UPI", "Cash"))
+        self.assertTrue(items[cash_adv]["overdue"], "An advance older than 7 days with nothing settled is overdue")
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{first}/adjust", json=dict(kind="advance", advance=paid_now)))
+        adj = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]["adjustments"]
+        self.assertEqual((adj[0]["advance_kind"], self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]["payable"]), ("Paid before bill", "440"))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{cash_adv}/return", json=dict(date="2026-10-04", amount="100", mode="cash")))
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/advances/{cash_adv}/return", json=dict(date="2026-10-04", amount="1", mode="Gold")).status_code, 400)
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{first}/action", json=dict(action="Submit")))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{first}/action", json=dict(action="Approve")))
+        # Part paid in cash with no voucher and no bank account, the rest by UPI; a bank transfer still needs the bank account.
+        self.assertIn("bank account", self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-10-06", items=[dict(sheet=first, utr="UTR12345")])).json()["detail"])
+        self.assertEqual(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-10-06", mode="Barter", items=[dict(sheet=first)])).status_code, 400)
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-10-06", mode="Cash", paid_to="Mode Sup", items=[dict(sheet=first, amount="200")])))
+        self.assertIn("UPI transaction ID", self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-10-07", mode="UPI", items=[dict(sheet=first)])).json()["detail"])
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-10-07", mode="UPI", paid_from="GPay", items=[dict(sheet=first, utr="upi 4455 6677")])))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))
+        self.assertEqual((s["pay"]["state"], s["pay"]["paid"]), ("Paid", "440"))
+        self.assertEqual([(x["mode"], x["utr"], x["holder"]) for x in s["pay"]["payments"]], [("Cash", "", "Mode Sup"), ("UPI", "UPI44556677", "Mode Sup")])
+        self.assertIn("by Cash", " ".join(str(h["detail"]) for h in s["history"]))
+        listed = self.ok(self.acct.get("/api/supervisor-payments?mode=UPI"))["items"]
+        self.assertEqual([x["sheet"] for x in listed if x["sheet"] == first], [first])
+        ws = load_workbook(io.BytesIO(self.acct.get("/api/supervisor-payments/xlsx").content)).active
+        self.assertEqual([c.value for c in ws[1]][:3], ["Paid on", "How paid", "UTR / reference"])
+        # The bill comes after payment: the photo is filed against the paid line; amounts and payment stay as they were.
+        awaited = self.ok(self.acct.get(f"/api/supervisor-expenses/bills-awaited?supervisor={sup}"))["items"]
+        self.assertEqual([(x["description"], x["total"], x["state"], x["note"]) for x in awaited], [("Hotel", "1000", "Paid", "hotel to send bill")])
+        from PIL import Image
+        png = io.BytesIO(); Image.new("RGB", (63, 40), "white").save(png, "PNG")
+        photo = self.ok(self.acct.post("/api/supervisor-expenses/bills", data=dict(supervisor=str(sup)), files=dict(file=("hotel-bill.png", png.getvalue(), "image/png"))))["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/bills/{photo}/attach", json=dict(line=awaited[0]["id"])))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))
+        d = s["lines"][0]["details"]
+        self.assertEqual((d.get("bill_pending"), d["bill_received"]["photo"], s["bills_awaited"], s["pay"]["state"], s["total"]), (None, photo, 0, "Paid", "1040"))
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/bills-awaited?supervisor={sup}"))["items"], [])
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/bills/{photo}/attach", json=dict(line=awaited[0]["id"])).status_code, 400, "Filed once")
+        xerox = s["lines"][1]["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{xerox}/bill", json=dict(action="pending", note="xerox shop slip")))
+        self.assertIn("why", self.acct.post(f"/api/supervisor-expenses/lines/{xerox}/bill", json=dict(action="clear")).json()["detail"])
+        self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{xerox}/bill", json=dict(action="clear", note="shop gives no slip, PC confirmed")))
+        # One statement: advances and how they were settled, and every sheet with what is paid.
+        st = self.ok(self.acct.get(f"/api/supervisor-expenses/statement/{sup}"))
+        t = st["totals"]
+        self.assertEqual((t["given"], t["adjusted"], t["returned"], t["outstanding"], t["overdue"], t["paid"], t["to_pay"]), ("900", "600", "100", "200", "200", "440", "0"))
+        self.assertEqual((t["net_side"], t["net"]), ("supervisor holds", "200"))
+        self.assertEqual([e["what"] for e in st["entries"]], ["Advance given", "Paid before bill", "Money returned by supervisor", "Taken off expense sheet"])
+        self.assertEqual(st["entries"][-1]["balance"], "200")
+        self.assertEqual([(x["id"], [p["mode"] for p in x["pays"]]) for x in st["sheets"]], [(first, ["Cash", "UPI"])])
+        # A line still waiting for its bill keeps that mark through a later correction; a received bill is kept too.
+        second = mk(sup, "2026-10-10", "2026-10-12", [line("2026-10-11", "500", details=dict(bill_pending=True))])
+        s2 = self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{second}", json=dict(version=s2["version"], reason="amount", lines=[dict(s2["lines"][0], amounts={"Hotel / Lodge": "450"})])))
+        self.assertTrue(self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["lines"][0]["details"]["bill_pending"])
+
     def test_settling_a_later_upload_replaces_the_undecided_one(self):
         a = self.ok(self.acct.post("/api/supervisor-expenses", json=dict(new_supervisor=dict(name="Re Upload Sup", pc_name="Re PC"), period_start="2026-08-01",
                                                                          period_end="2026-08-05", lines=[dict(date="2026-08-02", description="test", amounts={"Xerox": "10"})])))

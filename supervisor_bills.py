@@ -166,6 +166,21 @@ def add_to_sheet(db, u, bid, p):
     return out
 
 
+def attach(db, u, bid, p):
+    """A bill that arrives after its expense was entered (often after it was paid): file the photo against that line.
+    The line's amounts and the sheet's approval or payment do not change."""
+    se.writer(u)
+    b = one(db, "SELECT * FROM fs_bill WHERE id=?", (bid,))
+    require(b["status"] == "To check", "This photo is already dealt with.")
+    line = one(db, "SELECT l.id,l.sheet,e.supervisor FROM fs_expense_line l JOIN fs_expense_sheet e ON e.id=l.sheet WHERE l.id=?", (int(p.get("line") or 0),))
+    require(line["supervisor"] == b["supervisor"], "That expense line is on another supervisor's sheet.")
+    out = se.bill_status(db, u, line["id"], dict(action="received", note=clean(p.get("note"), 200) or f"Photo {b['name']}", photo=b["id"]))
+    db.execute("UPDATE fs_bill SET status='Added', sheet=?, line=?, note=?, done_by=?, done_at=? WHERE id=?",
+               (line["sheet"], line["id"], "Bill for an expense already entered", u["id"], now(), bid))
+    audit(db, u["id"], "Filed late bill photo against expense line", "fs_bill", bid, f"Sheet no. {line['sheet']}, line {line['id']}")
+    return out
+
+
 def skip(db, u, bid, p):
     se.writer(u)
     b = one(db, "SELECT * FROM fs_bill WHERE id=?", (bid,))

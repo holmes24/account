@@ -3,6 +3,7 @@ import {Plus,Download,Send,CheckCircle2,Undo2,XCircle,Upload} from 'lucide-react
 import {api} from './lib';
 import {DataTable,useLoad,Section,Note,ErrorText,Busy,Reload,L,inr,stamp,ddmmyyyy} from './workbench';
 import {BankForm,bankLabel} from './bank';
+import {PAY_MODES,REF_LABEL} from './supervisor-settlement';
 
 /* Approval and payment of field supervisor expense sheets: the same steps as wages
    (send for approval → Signatory approves → choose bank account → bank payment sheet → mark paid with UTR). */
@@ -27,6 +28,8 @@ export function PayPanel({s,id,user,canWrite,changed,compare}:any){
  const [saved,,reloadSaved]=useLoad<any>('bank-details',[]);
  const [adding,A]=useState(false),[msg,M]=useState(''),[err,E]=useState('');
  const [paidOn,PO]=useState(today()),[paidFrom,PF]=usePaidFrom(),[utr,U]=useState(''),[amount,Am]=useState('');
+ const [mode,Mo]=useState('Bank transfer'),[paidTo,PT]=useState('');
+ const bankMode=mode==='Bank transfer';
  const act=async(action:string,ask?:string,need=false)=>{let note='';if(ask){const t=window.prompt(ask);if(t===null)return;note=t.trim();if(need&&note.length<3){E('Please type the reason.');return}}
   E('');await api(`supervisor-expenses/${id}/action`,{action,note,version:s.version});M('');changed()};
  const setBank=async(bid:any)=>{E('');try{await api(`supervisor-expenses/${id}/bank`,{beneficiary:bid?Number(bid):null});changed()}catch(x:any){E(x.message)}};
@@ -38,10 +41,11 @@ export function PayPanel({s,id,user,canWrite,changed,compare}:any){
  const fullyPaid=p.state==='Paid';
  const bankLocked=p.status==='Rejected'||fullyPaid||!canWrite;
  const pay=async()=>{
-  if(!utr.trim())throw Error('Enter the UTR / reference of the bank transfer.');
+  if(mode!=='Cash'&&!utr.trim())throw Error(`Enter the ${REF_LABEL[mode]}.`);
   const amt=amount.trim()||p.balance;
-  if(!window.confirm(`Record ${inr(amt)} paid to ${p.bank?.name} on ${ddmmyyyy(paidOn)} from ${paidFrom||'—'}, UTR ${utr}?${Number(amt)<Number(p.balance)?` ${inr(Number(p.balance)-Number(amt))} will still be due.`:''}`))return;
-  await api('supervisor-payments',{paid_on:paidOn,paid_from:paidFrom,items:[{sheet:id,utr,amount:amt}]});U('');Am('');M('Payment recorded.');changed()};
+  const to=bankMode?p.bank?.name:(paidTo.trim()||s.name);
+  if(!window.confirm(`Record ${inr(amt)} paid to ${to} by ${mode} on ${ddmmyyyy(paidOn)}${paidFrom?' from '+paidFrom:''}${utr?`, ${REF_LABEL[mode].replace(' (optional)','')} ${utr}`:''}?${Number(amt)<Number(p.balance)?` ${inr(Number(p.balance)-Number(amt))} will still be due.`:''}`))return;
+  await api('supervisor-payments',{paid_on:paidOn,paid_from:paidFrom,mode,paid_to:bankMode?'':paidTo,items:[{sheet:id,utr,amount:amt}]});U('');Am('');PT('');M('Payment recorded.');changed()};
  return <div className="panel pad fs-paypanel">
   <div className="row gap" style={{justifyContent:'space-between',alignItems:'center',flexWrap:'wrap'}}><h3 style={{margin:0}}>Approval and payment</h3><StatePill state={p.state}/></div>
   <Steps state={p.state}/>
@@ -76,16 +80,19 @@ export function PayPanel({s,id,user,canWrite,changed,compare}:any){
   {adding&&<BankForm person="supervisor" initial={{employee_name:s.name,name:s.name,ulb:s.ulb,pc_name:s.pc_name,phone:s.phone,source:'Field supervisor'}} cancel={()=>A(false)}
    onSaved={async(bid:number)=>{A(false);await reloadSaved();await setBank(bid)}}/>}
   {!p.bank&&p.status!=='Rejected'&&<p className="muted small">★ marks accounts used before for {s.name}. The account can be chosen now or after approval; it never changes the amount.</p>}
-  {approved&&!fullyPaid&&canWrite&&(p.bank?<div className="paybar">
-   <div className="paybar-sum"><b>Record a payment</b><small>After the bank transfer, enter the UTR. For a part payment, type the amount paid.</small></div>
+  {approved&&!fullyPaid&&canWrite&&<div className="paybar">
+   <div className="paybar-sum"><b>Record a payment</b><small>Choose how it was paid. For a part payment, type the amount paid; the rest stays due.</small></div>
+   <L label="How paid"><select value={mode} onChange={e=>Mo(e.target.value)}>{PAY_MODES.map(m=><option key={m}>{m}</option>)}</select></L>
    <L label="Paid on"><input type="date" value={paidOn} max={today()} onChange={e=>PO(e.target.value)}/></L>
-   <L label="Paid from"><input value={paidFrom} onChange={e=>PF(e.target.value)} placeholder="YES BANK / GPay"/></L>
-   <L label="UTR / reference"><input className="utr" value={utr} onChange={e=>U(e.target.value.toUpperCase())} placeholder="UTR / reference"/></L>
+   <L label="Paid from"><input value={paidFrom} onChange={e=>PF(e.target.value)} placeholder={mode==='Cash'?'Office cash':'YES BANK / GPay'}/></L>
+   {!bankMode&&<L label={mode==='UPI'?'Paid to (UPI ID or phone)':mode==='Cash'?'Received by':'Cheque in the name of'}><input value={paidTo} onChange={e=>PT(e.target.value)} placeholder={s.name}/></L>}
+   <L label={REF_LABEL[mode]}><input className="utr" value={utr} onChange={e=>U(e.target.value.toUpperCase())} placeholder={REF_LABEL[mode]}/></L>
    <L label={`Amount paid (to pay ${inr(p.balance)})`}><input value={amount} onChange={e=>Am(e.target.value)} placeholder={String(p.balance)} inputMode="decimal"/></L>
-   <div style={{alignSelf:'end'}}><Busy label={`Mark paid · ${inr(amount.trim()||p.balance)}`} run={pay}/></div>
-  </div>:<Note kind="warn">Choose the bank account above before marking this sheet paid.</Note>)}
-  {p.payments.length>0&&<div className="dt-wrap"><table className="dt"><thead><tr><th>Paid on</th><th>UTR / reference</th><th>Paid to</th><th>Paid from</th><th className="num">Amount</th><th>Recorded by</th><th></th></tr></thead><tbody>
-   {p.payments.map((x:any)=><tr key={x.id} className={x.reversed?'muted':''}><td>{ddmmyyyy(x.paid_on)}</td><td><b>{x.utr}</b></td><td>{x.holder}<small>····{String(x.account_no).slice(-4)} · {x.bank||x.ifsc}</small></td><td>{x.paid_from||'—'}</td><td className="num">{x.reversed?<s>{inr(x.amount)}</s>:inr(x.amount)}</td>
+   <div style={{alignSelf:'end'}}>{bankMode&&!p.bank?<span className="muted small">Choose the bank account above, or pick UPI, Cash or Cheque.</span>:<Busy label={`Mark paid · ${inr(amount.trim()||p.balance)}`} run={pay}/>}</div>
+  </div>}
+  {s.bills_awaited>0&&<Note kind="warn">{s.bills_awaited} line{s.bills_awaited===1?' is':'s are'} waiting for a bill. Paying is allowed; file the bill when it comes (Bill photos, or “Bill received” on the line). To keep the money back until then, use “Hold an amount” in Settlement.</Note>}
+  {p.payments.length>0&&<div className="dt-wrap"><table className="dt"><thead><tr><th>Paid on</th><th>How paid</th><th>Paid to</th><th>Paid from</th><th className="num">Amount</th><th>Recorded by</th><th></th></tr></thead><tbody>
+   {p.payments.map((x:any)=><tr key={x.id} className={x.reversed?'muted':''}><td>{ddmmyyyy(x.paid_on)}</td><td>{x.mode||'Bank transfer'}{x.utr&&<small><b>{x.utr}</b></small>}</td><td>{x.holder}{x.account_no?<small>····{String(x.account_no).slice(-4)} · {x.bank||x.ifsc}</small>:x.paid_to&&x.paid_to!==x.holder?<small>{x.paid_to}</small>:null}</td><td>{x.paid_from||'—'}</td><td className="num">{x.reversed?<s>{inr(x.amount)}</s>:inr(x.amount)}</td>
     <td>{x.author_name}<small>{stamp(x.created)}{x.source==='Sheet upload'?' · from uploaded sheet':''}</small></td>
     <td>{x.reversed?<span className="pill grey" title={x.reverse_reason}>Cancelled: {x.reverse_reason}</span>:canWrite&&<button className="textbtn small" onClick={async()=>{try{if(await cancelPayment(x.id,s.name,x.amount)){M('Payment cancelled.');changed()}}catch(e:any){E(e.message)}}}><Undo2 size={12}/>Cancel payment</button>}</td></tr>)}
   </tbody></table></div>}
@@ -96,7 +103,7 @@ export function PayPanel({s,id,user,canWrite,changed,compare}:any){
 /** Expenses → Pay supervisors: what is waiting, the weekly bank payment sheet, the upload after paying, and the paid list. */
 export function PaySupervisors({user,open}:any){
  const [counts,,loadCounts]=useLoad<any>('supervisor-payments/counts',[]);
- const [f,F]=useState<any>({start:'',end:'',pc:'',search:'',reversed:''});
+ const [f,F]=useState<any>({start:'',end:'',pc:'',search:'',mode:'',reversed:''});
  const q=Object.entries(f).filter(([,v])=>v).map(([k,v])=>`${k}=${encodeURIComponent(String(v))}`).join('&');
  const [data,err,load]=useLoad<any>('supervisor-payments?'+q,[q]);
  const [msg,M]=useState('');
@@ -115,22 +122,23 @@ export function PaySupervisors({user,open}:any){
   </Section>
   <WeeklySheet/>
   <UploadPaid done={(t:string)=>{M(t);refresh()}}/>
-  <Section title="Paid supervisor expenses" sub="Every payment recorded against approved supervisor sheets: date, UTR and the bank account the money went to."
+  <Section title="Paid supervisor expenses" sub="Every payment recorded against approved supervisor sheets: date, how it was paid (bank, UPI, cash or cheque), the reference and where the money went."
    actions={<><a className="soft small" href={'/api/supervisor-payments/xlsx?'+q}><Download size={14}/>Download Excel</a><Reload load={refresh}/></>}>
    <div className="fields six">
     <L label="Paid between"><input type="date" value={f.start} onChange={set('start')}/></L>
     <L label="and"><input type="date" value={f.end} onChange={set('end')}/></L>
     <L label="Project Coordinator (PC)"><input list="fs-pay-pcs" value={f.pc} onChange={set('pc')} placeholder="All PCs — type a name"/></L>
     <L label="Search"><input value={f.search} onChange={set('search')} placeholder="Supervisor, account holder, UTR or ULB"/></L>
+    <L label="How paid"><select value={f.mode} onChange={set('mode')}><option value="">All</option>{PAY_MODES.map(m=><option key={m}>{m}</option>)}</select></L>
     <label className="row gap small" style={{alignSelf:'end',paddingBottom:8}}><input type="checkbox" checked={!!f.reversed} onChange={set('reversed')}/>Also show cancelled payments</label>
    </div>
    <datalist id="fs-pay-pcs">{[...new Set((data?.items||[]).map((x:any)=>x.pc_name).filter(Boolean))].map((x:any)=><option key={x} value={x}/>)}</datalist>
    {data&&<div className="summary4"><div><small>Payments</small><b>{data.count}</b></div><div><small>Total paid</small><b>{inr(data.total)}</b></div></div>}
    <ErrorText e={err}/>{msg&&<Note>{msg}</Note>}
    <DataTable rows={data?.items||[]} initialSort="paid_on" onRow={open?(r:any)=>open(r.sheet):undefined} empty="No supervisor expenses marked paid yet. Approve a sheet, pay it from the bank payment sheet, then upload the filled sheet above or mark it paid on the sheet." cols={[
-    {key:'paid_on',label:'Paid on',date:true},{key:'utr',label:'UTR / reference',render:(r:any)=><b>{r.utr}</b>},
+    {key:'paid_on',label:'Paid on',date:true},{key:'mode',label:'How paid',render:(r:any)=><>{r.mode||'Bank transfer'}{r.utr&&<small><b>{r.utr}</b></small>}</>},
     {key:'supervisor_name',label:'Field supervisor',render:(r:any)=><>{r.supervisor_name}<small>{r.supervisor_code} · {r.ulb||'no ULB'}</small></>},
-    {key:'holder',label:'Paid to',render:(r:any)=><>{r.holder}<small className="block muted">····{String(r.account_no).slice(-4)} · {r.bank||r.ifsc}</small></>},
+    {key:'holder',label:'Paid to',render:(r:any)=><>{r.holder}{r.account_no&&<small className="block muted">····{String(r.account_no).slice(-4)} · {r.bank||r.ifsc}</small>}</>},
     {key:'amount',label:'Amount',money:true},{key:'paid_from',label:'Paid from'},{key:'pc_name',label:'PC'},
     {key:'period_start',label:'Expense period',render:(r:any)=>`${ddmmyyyy(r.period_start)} – ${ddmmyyyy(r.period_end)}`},
     {key:'author_name',label:'Recorded by',render:(r:any)=><>{r.author_name}<small className="block muted">{stamp(r.created)}{r.source==='Sheet upload'?' · uploaded':''}</small></>},

@@ -88,3 +88,14 @@
 | Advance expenses due 7 days after actual issue; overdue listed; no automatic salary deduction. | `registers.advance_register` | Implemented and tested. |
 | Fooding next week is copied from the previous roster, takes rates from a confirmed weekly meal-rate policy where one exists, and must be reviewed (checkbox and note) before submission. | `fooding_rosters.prepare_next_week` | Implemented and tested. |
 | Auditor role: read-only access to registers, reports, dashboard and audit log. Creating one needs a Signatory. | `registers.py`, `accounts.py` | Implemented and tested. |
+
+## Supervisor payment cases (added 5 Dec 2026)
+
+| Rule | Source | Behaviour |
+|---|---|---|
+| Every supervisor payment and advance records how it was paid: Bank transfer, UPI, Cash or Cheque. | charan, 5 Dec 2026 | Bank transfer needs the saved bank account and UTR. UPI needs the UPI transaction ID, a cheque its number; cash takes an optional voucher number. Existing payments read as Bank transfer. |
+| An expense paid straight away, before its sheet or bill, is recorded as "Paid before bill". | charan, 5 Dec 2026 | Stored with advances; needs what it was for; taken off the sheet like an advance, or returned. |
+| Advances unsettled 7 days after they were given are overdue. | New-Bank Adv.format.pdf | Shown as overdue in the advances list, the sheet's settlement and the supervisor statement. No automatic salary deduction. |
+| A bill may arrive after the expense is entered, approved or paid. | charan, 5 Dec 2026 | The line is marked "Bill to come" and listed under "Bills still awaited". Filing the bill (photo, "Bill received", or "No bill will come" with a reason) never changes amounts, approval or payments, and is kept in the sheet history. Paying with a bill awaited is allowed; "Hold an amount" keeps money back if wanted. |
+| One statement per supervisor. | charan, 5 Dec 2026 | Advances and paid-before-bill amounts, how each was settled, every sheet with cuts, payable and payments, and the net position (company owes / supervisor holds). |
+

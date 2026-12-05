@@ -276,7 +276,8 @@ def pick_lists(db, u):
     except Exception:
         ulbs = []
     ulbs = sorted(set(ulbs) | {r["ulb"] for r in db.execute("SELECT DISTINCT ulb FROM fs_supervisor WHERE ulb!=''")}, key=str.lower)
-    return dict(pcs=pcs, ulbs=ulbs, categories=CATEGORIES, payment_modes=PAYMENT_MODES,
+    import supervisor_payments as sp
+    return dict(pcs=pcs, ulbs=ulbs, categories=CATEGORIES, payment_modes=PAYMENT_MODES, pay_modes=sp.MODES, ref_labels=sp.REF_LABEL,
                 supervisors=supervisors(db, u))
 
 
@@ -360,6 +361,12 @@ def _details(d):
             out[key] = fmt(amount(d[key]))
     if d.get("separate_auto") in (True, 1, "1", "true", "yes"):
         out["separate_auto"] = True
+    # Paid now, bill to come later: the line is paid as usual and listed under "Bills still awaited" until the bill arrives.
+    if d.get("bill_pending") in (True, 1, "1", "true", "yes"):
+        out["bill_pending"] = True
+        note = clean(d.get("bill_note"), 200)
+        if note:
+            out["bill_note"] = note
     # The accountant's cut on an amount, as marked in red on the paper sheet: {"Auto": "24"}.
     cuts = d.get("cuts") or {}
     require(isinstance(cuts, dict), "Deductions are not valid.")
@@ -543,7 +550,75 @@ def detail(db, u, sheet_id):
     s["others"] = rows(db, "SELECT id,version,period_start,period_end,status FROM fs_expense_sheet WHERE supervisor=? AND id!=? ORDER BY period_start", (s["supervisor"], sheet_id))
     import supervisor_payments
     s["pay"] = supervisor_payments.summary(db, s)
+    s["bills_awaited"] = sum(1 for x in s["lines"] if (x.get("details") or {}).get("bill_pending"))
     return s
+
+
+# ---------------- Bills that come after the expense is entered or paid ----------------
+
+def bill_status(db, u, line_id, p):
+    """Mark a line's bill as still to come, or as received (with an optional bill photo), at any step, even on an
+    approved or paid sheet: the amounts never change here, so nothing already approved or paid moves."""
+    writer(u)
+    x = one(db, "SELECT * FROM fs_expense_line WHERE id=?", (int(line_id),))
+    s = _sheet_row(db, x["sheet"])
+    require((s.get("status") or "Draft") != "Rejected", "This sheet is rejected.")
+    d = json.loads(x.get("details") or "{}")
+    act = clean(p.get("action"), 20)
+    note = clean(p.get("note"), 200)
+    label = f"{_ddmm(x['date'])} {x['description'] or ''}".strip()
+    if act == "pending":
+        require(not d.get("bill_pending"), "This line is already waiting for its bill.")
+        d["bill_pending"] = True
+        d.pop("bill_received", None)
+        if note:
+            d["bill_note"] = note
+        event, detail = "Bill to come", f"{label}: bill to come" + (f" ({note})" if note else "")
+    elif act == "received":
+        require(d.get("bill_pending"), "This line is not waiting for a bill.")
+        d.pop("bill_pending", None)
+        d.pop("bill_note", None)
+        d["bill_received"] = dict(date=now()[:10], note=note, photo=p.get("photo") or None, by=u.get("name") or "")
+        event, detail = "Bill received later", f"{label}: bill received" + (f" ({note})" if note else "") + (" · photo added" if p.get("photo") else "")
+    elif act == "clear":
+        require(d.get("bill_pending"), "This line is not waiting for a bill.")
+        require(len(note) >= 3, "Say why no bill will come (for example: auto, no bill given; PC confirmed).")
+        d.pop("bill_pending", None)
+        d.pop("bill_note", None)
+        d["bill_received"] = dict(date=now()[:10], note="No bill: " + note, photo=None, by=u.get("name") or "")
+        event, detail = "Bill no longer awaited", f"{label}: {note}"
+    else:
+        raise ValueError("Unknown action.")
+    db.execute("UPDATE fs_expense_line SET details=? WHERE id=?", (json.dumps(d), x["id"]))
+    version = s["version"] + 1
+    db.execute("UPDATE fs_expense_sheet SET version=?,modified=? WHERE id=?", (version, now(), s["id"]))
+    _history(db, u, s["id"], version, event, detail)
+    return dict(id=s["id"], version=version)
+
+
+def awaited_bills(db, u, supervisor=0):
+    """Lines marked "bill to come", oldest first, with how long each has waited and where its sheet stands."""
+    reader(u)
+    from datetime import date
+    sql = ("SELECT l.id,l.sheet,l.date,l.description,l.amounts,l.details,e.supervisor,e.name,e.period_start,e.period_end,coalesce(e.status,'Draft') status,"
+           "s.code supervisor_code FROM fs_expense_line l JOIN fs_expense_sheet e ON e.id=l.sheet JOIN fs_supervisor s ON s.id=e.supervisor "
+           "WHERE l.details LIKE '%bill_pending%'")
+    args = []
+    if supervisor:
+        sql += " AND e.supervisor=?"; args.append(int(supervisor))
+    out = []
+    import supervisor_payments as sp
+    for r in rows(db, sql + " ORDER BY l.date,l.id", args):
+        d = json.loads(r["details"] or "{}")
+        if not d.get("bill_pending"):
+            continue
+        amounts = json.loads(r["amounts"])
+        st = sp.pay_states(db, [r["sheet"]])[r["sheet"]]
+        out.append(dict(id=r["id"], sheet=r["sheet"], supervisor=r["supervisor"], name=r["name"], supervisor_code=r["supervisor_code"], date=r["date"],
+                        description=r["description"], total=fmt(_total(amounts)), categories=", ".join(amounts), note=d.get("bill_note") or "",
+                        period_start=r["period_start"], period_end=r["period_end"], state=st["state"],
+                        days=(date.today() - date.fromisoformat(r["date"])).days))
+    return out
 
 
 PLAIN = {
@@ -701,6 +776,8 @@ def edit_sheet(db, u, sheet_id, p):
                 require(lid in old, "A line on this sheet could not be found. Reload and try again.")
                 keep.add(lid)
                 prev = old[lid]
+                if (prev.get("details") or {}).get("bill_received") and not line["details"].get("bill_pending"):
+                    line["details"]["bill_received"] = prev["details"]["bill_received"]
                 if any(prev[k] != line[k] for k in ("date", "description", "amounts", "payment_mode", "note", "details")):
                     changed.append(dict(before=_describe(prev), after=_describe(line), note=line["note"]))
                     db.execute("UPDATE fs_expense_line SET date=?,description=?,amounts=?,payment_mode=?,note=?,details=? WHERE id=?",

@@ -165,3 +165,7 @@ input[list]::-webkit-calendar-picker-indicator{display:none!important}
 .fs-inline{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.fs-inline.col{flex-direction:column;align-items:stretch;margin-top:6px}
 .fs-red{display:block;color:#b42318;font-size:.75rem}.fs-cut span{color:#b42318}.fs-cut input{border-color:#f1b5ae}
 .fs-cutcell{min-width:150px}.fs-cutcell b{color:#b42318;display:block}.fs-cutcell input{width:100%;font-size:12px;padding:3px 6px;margin-top:3px}
+/* Late bills and supervisor statement */
+.fs-billmark{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:3px}.fs-billmark .pill{font-size:11px}
+.fs-quiet{opacity:.55}.fs-quiet:hover,.fs-quiet:focus{opacity:1}
+.fs-adv .pill{margin-left:6px;font-size:10px;padding:0 6px}

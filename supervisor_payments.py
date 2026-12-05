@@ -6,8 +6,9 @@ Steps
 3. Approved: a Signatory approves. The payable amount at that moment is fixed as the approved amount,
    so a later rule change never changes what is owed. Return to draft (with a reason) unlocks it again
    as long as nothing has been paid.
-4. Paid: Accounts records each bank transfer with the UTR, paid date and the account paid from,
-   on the sheet, or by uploading the filled bank payment sheet. Unpaid / Part paid / Paid follows
+4. Paid: Accounts records each payment with how it was paid (bank transfer, UPI, cash or cheque), its
+   reference (UTR, UPI transaction ID, cash voucher or cheque number), the paid date and the account paid
+   from, on the sheet, or by uploading the filled bank payment sheet. Unpaid / Part paid / Paid follows
    from the payments against the approved amount.
 
 Differences from wages, on purpose
@@ -50,6 +51,33 @@ CREATE INDEX IF NOT EXISTS ix_fs_payment_sheet ON fs_payment(sheet);
 CREATE INDEX IF NOT EXISTS ix_fs_payment_utr ON fs_payment(utr);
 CREATE INDEX IF NOT EXISTS ix_fs_payment_date ON fs_payment(paid_on);
 """
+# How money reached the supervisor. Only a bank transfer needs the saved bank account.
+MODES = ["Bank transfer", "UPI", "Cash", "Cheque"]
+REF_LABEL = {"Bank transfer": "UTR", "UPI": "UPI transaction ID", "Cash": "voucher no.", "Cheque": "cheque no."}
+
+
+def pay_mode(value, default="Bank transfer"):
+    v = clean(value, 30) or default
+    found = next((m for m in MODES if m.casefold() == v.casefold()), None)
+    require(found, "Choose how it was paid: " + ", ".join(MODES) + ".")
+    return found
+
+
+def reference(mode, value):
+    """UTR for a bank transfer, UPI transaction ID, cheque number; a cash voucher number is optional."""
+    if mode == "Cash" and not str(value or "").strip():
+        return ""
+    import wage_payments as wp
+    try:
+        return wp._utr(value)
+    except ValueError:
+        raise ValueError(f"Enter the {REF_LABEL[mode]} (4 to 40 letters or digits)." if mode != "Bank transfer" else
+                         "Enter the UTR / reference number (4 to 40 letters or digits).")
+
+
+def describe(mode, ref):
+    mode = mode or "Bank transfer"
+    return f"{mode}" + (f" {REF_LABEL[mode]} {ref}" if ref else "")
 
 
 def migrate(db):
@@ -58,6 +86,10 @@ def migrate(db):
         if name not in have:
             db.execute(f"ALTER TABLE fs_expense_sheet ADD COLUMN {name} {ddl}")
     db.executescript(SCHEMA)
+    pay_cols = {r["name"] for r in db.execute("PRAGMA table_info(fs_payment)")}
+    for name, ddl in (("mode", "TEXT NOT NULL DEFAULT 'Bank transfer'"), ("paid_to", "TEXT NOT NULL DEFAULT ''")):
+        if name not in pay_cols:
+            db.execute(f"ALTER TABLE fs_payment ADD COLUMN {name} {ddl}")
 
 
 def _d(x):
@@ -249,13 +281,16 @@ def _payable(db, sheet_id):
 
 
 def mark_paid(db, u, p, source="Manual"):
-    """items: [{sheet, utr, amount?}] with one paid_on / paid_from. Amount defaults to the balance;
-    a smaller amount is a part payment. The same UTR on several items means one bulk transfer."""
+    """items: [{sheet, utr, amount?}] with one paid_on / paid_from / mode. Amount defaults to the balance;
+    a smaller amount is a part payment. The same UTR on several items means one bulk transfer.
+    mode: Bank transfer (needs the saved bank account and UTR), UPI (UPI transaction ID; paid_to = UPI ID or phone),
+    Cash (voucher number optional; paid_to = who received it) or Cheque (cheque number)."""
     finance(u)
     items = p.get("items")
     require(isinstance(items, list) and 0 < len(items) <= 2000, "Choose the sheets to mark as paid.")
     paid_on = _paid_on(p.get("paid_on"))
     paid_from = clean(p.get("paid_from"), 60)
+    mode = pay_mode(p.get("mode"))
     note = clean(p.get("note"), 500)
     batch = secrets.token_hex(8)
     done, total, seen = [], Decimal(0), set()
@@ -266,23 +301,30 @@ def mark_paid(db, u, p, source="Manual"):
         s = _payable(db, sid)
         who = f"{s['name']} ({_ddmm(s['period_start'])} to {_ddmm(s['period_end'])})"
         require(s["status"] == "Approved", f"{who}: the sheet is not approved yet.")
-        require(s["beneficiary"] and s["account_no"], f"{who}: choose the bank account before marking paid.")
+        if mode == "Bank transfer":
+            require(s["beneficiary"] and s["account_no"], f"{who}: choose the bank account before marking paid by bank transfer.")
         require(s["balance"] > 0, f"{who} is already fully paid.")
         amount = s["balance"] if item.get("amount") in (None, "") else _money(re.sub(r"[,₹\s]", "", str(item["amount"])))
         require(amount > 0, f"{who}: enter the amount paid.")
         require(amount <= s["balance"], f"{who}: {_inr(amount)} is more than the {_inr(s['balance'])} still to pay.")
-        utr = _utr(item.get("utr"))
-        clash = db.execute("SELECT e.name FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet "
-                           "WHERE w.utr=? AND w.reversed IS NULL AND w.batch!=? LIMIT 1", (utr, batch)).fetchone()
-        require(not clash, f"UTR {utr} is already recorded for {clash['name']}. Check the reference." if clash else "")
+        utr = reference(mode, item.get("utr"))
+        if utr:
+            clash = db.execute("SELECT e.name FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet "
+                               "WHERE w.utr=? AND w.reversed IS NULL AND w.batch!=? LIMIT 1", (utr, batch)).fetchone()
+            require(not clash, f"{REF_LABEL[mode].capitalize()} {utr} is already recorded for {clash['name']}. Check the reference." if clash else "")
+        bank = mode == "Bank transfer"
+        paid_to = clean(item.get("paid_to") or p.get("paid_to"), 100)
         wid = insert(db, "fs_payment", sheet=sid, batch=batch, amount=fmt(amount), paid_on=paid_on, utr=utr, paid_from=paid_from,
-                     beneficiary=s["beneficiary"], holder=s["holder"] or "", account_no=s["account_no"] or "", ifsc=s["ifsc"] or "",
-                     bank=s["bank_name"] or "", note=note, source=source, author=u["id"], created=now())
+                     beneficiary=s["beneficiary"] if bank else None, holder=(s["holder"] or "") if bank else (paid_to or s["name"]),
+                     account_no=(s["account_no"] or "") if bank else "", ifsc=(s["ifsc"] or "") if bank else "",
+                     bank=(s["bank_name"] or "") if bank else "", note=note, source=source, author=u["id"], created=now(),
+                     mode=mode, paid_to=paid_to)
         left = s["balance"] - amount
         import supervisor_expenses as se
         version = _bump(db, sid)
+        to = f"to {s['holder']} ····{(s['account_no'] or '')[-4:]}" if bank else f"to {paid_to or s['name']}"
         se._history(db, u, sid, version, "Payment recorded" if not left else "Part payment recorded",
-                    f"{_inr(amount)} paid {_ddmm(paid_on)} UTR {utr} to {s['holder']} ····{(s['account_no'] or '')[-4:]}"
+                    f"{_inr(amount)} paid {_ddmm(paid_on)} by {describe(mode, utr)} {to}"
                     + (f" from {paid_from}" if paid_from else "") + (f". {_inr(left)} still to pay." if left else ". Fully paid."))
         done.append(wid)
         total += amount
@@ -298,20 +340,22 @@ def reverse(db, u, wid, p):
     require(len(reason) >= 5, "Give the reason for cancelling this payment (for example, transfer returned by the bank).")
     db.execute("UPDATE fs_payment SET reversed=?,reversed_by=?,reverse_reason=? WHERE id=?", (now(), u["id"], reason, wid))
     version = _bump(db, w["sheet"])
-    se._history(db, u, w["sheet"], version, "Payment cancelled", f"{_inr(w['amount'])} UTR {w['utr']}: {reason}")
+    se._history(db, u, w["sheet"], version, "Payment cancelled", f"{_inr(w['amount'])} {describe(w['mode'], w['utr'])}: {reason}")
     return wid
 
 
-LIST_SQL = """SELECT w.id,w.sheet,w.amount,w.paid_on,w.utr,w.paid_from,w.holder,w.account_no,w.ifsc,w.bank,w.note,w.source,w.created,
+LIST_SQL = """SELECT w.id,w.sheet,w.amount,w.paid_on,w.utr,w.mode,w.paid_to,w.paid_from,w.holder,w.account_no,w.ifsc,w.bank,w.note,w.source,w.created,
  w.reversed,w.reverse_reason,e.name supervisor_name,s.code supervisor_code,e.ulb,e.pc_name,e.period_start,e.period_end,e.approved_amount,
  a.name author_name,r.name reversed_name
  FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet JOIN fs_supervisor s ON s.id=e.supervisor
  LEFT JOIN person a ON a.id=w.author LEFT JOIN person r ON r.id=w.reversed_by"""
 
 
-def listing(db, u, start="", end="", search="", pc="", include_reversed=False):
+def listing(db, u, start="", end="", search="", pc="", include_reversed=False, mode=""):
     finance(u)
     where, args = [], []
+    if mode:
+        where.append("w.mode=?"); args.append(pay_mode(mode))
     if not include_reversed:
         where.append("w.reversed IS NULL")
     if start:
@@ -338,20 +382,20 @@ def xlsx(db, u, **filters):
     book = Workbook()
     sheet = book.active
     sheet.title = "Paid supervisor expenses"
-    sheet.append(["Paid on", "UTR / reference", "Field supervisor", "Supervisor ID", "Account holder", "Account number", "IFSC", "Bank",
+    sheet.append(["Paid on", "How paid", "UTR / reference", "Field supervisor", "Supervisor ID", "Account holder", "Account number", "IFSC", "Bank",
                   "Amount paid", "Paid from", "ULB", "PC", "Expense period", "Approved amount", "Recorded by"])
     for cell in sheet[1]:
         cell.font = Font(bold=True)
         cell.fill = PatternFill("solid", fgColor="DDEBF7")
     for x in data["items"]:
-        sheet.append([_ddmm(x["paid_on"]), x["utr"], safe(x["supervisor_name"]), x["supervisor_code"], safe(x["holder"]), x["account_no"], x["ifsc"],
+        sheet.append([_ddmm(x["paid_on"]), x["mode"], x["utr"], safe(x["supervisor_name"]), x["supervisor_code"], safe(x["holder"]), x["account_no"], x["ifsc"],
                       safe(x["bank"]), float(_d(x["amount"])), safe(x["paid_from"]), safe(x["ulb"]), safe(x["pc_name"]),
                       f"{_ddmm(x['period_start'])} to {_ddmm(x['period_end'])}", float(_d(x["approved_amount"])), safe(x["author_name"] or "")])
-        sheet.cell(sheet.max_row, 6).number_format = "@"
-    sheet.append(["Total", "", "", "", "", "", "", "", float(_d(data["total"]))])
+        sheet.cell(sheet.max_row, 7).number_format = "@"
+    sheet.append(["Total", "", "", "", "", "", "", "", "", float(_d(data["total"]))])
     for cell in sheet[sheet.max_row]:
         cell.font = Font(bold=True)
-    for i, w in enumerate([11, 22, 24, 12, 24, 20, 13, 24, 12, 14, 20, 18, 24, 14, 16], 1):
+    for i, w in enumerate([11, 13, 22, 24, 12, 24, 20, 13, 24, 12, 14, 20, 18, 24, 14, 16], 1):
         sheet.column_dimensions[get_column_letter(i)].width = w
     out = BytesIO()
     book.save(out)

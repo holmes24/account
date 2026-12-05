@@ -43,7 +43,7 @@ function LinesGrid({lines,set,categories,modes,period,suggest}:any){
    <td className="num" data-label="Line total"><b>{inr(lineTotal(l))}</b></td>
    <td className={'num fs-cutcell'+(cutTotal(l)>0?'':' fs-empty')} data-label="Deduction">{cutTotal(l)>0?<><b>− {inr(cutTotal(l))}</b><input value={l.details?.cut_reason||''} onChange={e=>upd(i,{details:{...l.details,cut_reason:e.target.value}})} placeholder="Why? e.g. 1.4 km by chart"/></>:''}</td>
    <td data-label="Who paid"><input list="fs-modes" value={l.payment_mode} onChange={e=>upd(i,{payment_mode:e.target.value})} placeholder="Who paid? e.g. Company QR"/></td>
-   <td data-label="Notes"><input value={l.note} onChange={e=>upd(i,{note:e.target.value})}/></td>
+   <td data-label="Notes"><input value={l.note} onChange={e=>upd(i,{note:e.target.value})}/><label className="fs-sub fs-tick" title="Paid or entered now; the bill will come later"><input type="checkbox" checked={!!l.details?.bill_pending} onChange={e=>upd(i,{details:{...l.details,bill_pending:e.target.checked}})}/><span>Bill to come</span></label></td>
    <td className="fs-remove"><button type="button" className="textbtn danger" title="Remove line" onClick={()=>set(lines.filter((_:any,j:number)=>j!==i))}><X size={14}/></button></td>
   </tr>)}</tbody>
   <tfoot><tr><td className="fs-empty"></td><td><b>Total</b></td>{order.map((c:string)=><td key={c} className="num" data-label={c}><b>{inr(totals[c])}</b></td>)}<td className="num" data-label="All lines"><b>{inr(sum(lines.map(lineTotal)))}</b></td><td className="num"><b>{sum(lines.map(cutTotal))>0?'− '+inr(sum(lines.map(cutTotal))):''}</b></td><td colSpan={3}></td></tr></tfoot></table></div>
@@ -143,6 +143,19 @@ function MergeOrDelete({s,id,changed,close,open}:any){
  </div>;
 }
 
+/** A line's bill: still to come (with buttons to mark it received), or received later (with the photo). Works on any sheet, even a paid one. */
+function BillMark({l,canWrite,changed}:any){
+ const d=l.details||{};const [err,E]=useState('');
+ const go=async(action:string,ask?:string,need=false)=>{let note='';if(ask){const t=window.prompt(ask);if(t===null)return;note=t.trim();if(need&&note.length<3)return}E('');try{await api(`supervisor-expenses/lines/${l.id}/bill`,{action,note});await changed()}catch(x:any){E(x.message)}};
+ return <span className="fs-billmark">
+  {d.bill_pending?<span className="pill amber">Bill to come{d.bill_note?': '+d.bill_note:''}</span>
+   :d.bill_received?<small className="muted">{String(d.bill_received.note||'').startsWith('No bill:')?d.bill_received.note:<>Bill received later {ddmmyyyy(d.bill_received.date)}{d.bill_received.photo&&<> · <a href={`/api/supervisor-expenses/bills/${d.bill_received.photo}/file`} target="_blank" rel="noopener">photo</a></>}</>}</small>:null}
+  {canWrite&&(d.bill_pending?<><button className="textbtn small" onClick={()=>go('received','Bill received. Add a note (optional), e.g. original bill in file 12.')}>Bill received</button><button className="textbtn small" onClick={()=>go('clear','Why will no bill come? e.g. auto, no bill given; PC confirmed.',true)}>No bill will come</button></>
+   :!d.bill_received&&<button className="textbtn small fs-quiet" onClick={()=>go('pending','Bill to come. What is awaited? (optional), e.g. hotel to send GST bill')}>Bill to come?</button>)}
+  {err&&<small className="error">{err}</small>}
+ </span>;
+}
+
 function SheetView({id,opts,close,changed,addBill,canWrite,upload,compare,reopen,user}:any){
  const [s,err,load]=useLoad<any>('supervisor-expenses/'+id);
  const [ups]=useLoad<any>('supervisor-expenses/uploads?sheet='+id);
@@ -193,7 +206,7 @@ function SheetView({id,opts,close,changed,addBill,canWrite,upload,compare,reopen
      <tbody>{s.lines.map((l:any)=>{const ck=(s.checks?.lines?.[l.id]||[]);const extra=[l.details?.km&&l.details.km+' km',l.details?.qty&&'qty '+l.details.qty,l.details?.separate_auto&&'separate auto'].filter(Boolean).join(' · ');
       const flags=ck.flatMap((c:any)=>[...(Number(c.over)>0&&!l.details?.cuts?.[c.category]?[`${c.category}: Rate master allows ${inr(c.eligible)}, so it suggests cutting ${inr(c.over)}`]:[]),...c.issues]);
       const ADV='Auto was not paid by QR (QR is preferred).';const real=flags.filter((f:string)=>f!==ADV);
-      return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><b>{inr(l.total)}</b>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
+      return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small><BillMark l={l} canWrite={canWrite&&s.pay?.status!=='Rejected'} changed={async()=>{await load();changed()}}/></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><b>{inr(l.total)}</b>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
       <td className="fs-check">{real.length?real.map((t:string,k:number)=><span key={k} className="fs-flag">⚠ {t}</span>):<span className="fs-ok">✓ OK</span>}{flags.includes(ADV)&&<small className="muted">Paid in cash, not QR</small>}</td></tr>})}</tbody>
      <tfoot><tr><td></td><td><b>Total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td></tr></tfoot></table></div>
     <h3 className="mt">Category totals</h3>
@@ -323,8 +336,8 @@ export function SupervisorExpenses({user}:any){
     {key:'flagged',label:'To check',render:(r:any)=><>{r.flagged>0?<span className="pill amber">{r.flagged} line{r.flagged===1?'':'s'}</span>:<span className="pill good">All OK</span>}{r.open_uploads>0&&<small className="warn">Supervisor's sheet to compare</small>}{r.overlaps>0&&<small className="warn">Dates overlap another sheet: open to merge</small>}</>}]}
     empty={canWrite?'No expense sheets yet. Press “Enter bill” to type in a supervisor’s paper form; the supervisor is added the first time.':'No expense sheets yet.'}/>
   </Section>
-  <BillPhotos opts={opts} canWrite={canWrite} changed={refresh}/>
-  <AdvancesSection canWrite={canWrite} supervisors={opts.supervisors}/>
+  <BillPhotos opts={opts} canWrite={canWrite} changed={refresh} open={(sid:number)=>M({type:'sheet',id:sid})}/>
+  <AdvancesSection canWrite={canWrite} supervisors={opts.supervisors} open={(sid:number)=>M({type:'sheet',id:sid})}/>
   {(ups?.items||[]).length>0&&<Section title="Uploaded supervisor sheets" sub="Excel sheets sent by supervisors, compared line by line with the bills entered here. Open one marked “To decide” to make the final sheet.">
    <DataTable rows={ups.items} onRow={(r:any)=>M({type:'compare',id:r.id})} cols={[{key:'supervisor_code',label:'Supervisor ID'},{key:'supervisor_name',label:'Supervisor'},
     {key:'period_start',label:'Period',render:(r:any)=>`${ddmmyyyy(r.period_start)} – ${ddmmyyyy(r.period_end)}`},{key:'file_name',label:'Supervisor\'s file'},{key:'received',label:'Uploaded',render:(r:any)=>stamp(r.received)},
@@ -360,13 +373,14 @@ function BillUpload({opts,close,saved}:any){
  </Modal>;
 }
 
-function BillCard({b,opts,drafts,changed}:any){
+function BillCard({b,opts,drafts,awaited,changed}:any){
  const g=b.guess||{};
  const [f,F]=useState<any>({date:g.date||'',category:g.category||'',amount:g.amount||'',description:'',payment_mode:'',into_sheet:''});
  const [err,E]=useState(''),[skip,S]=useState<string|null>(null),[big,Big]=useState(false);
  const fit=drafts.find((d:any)=>f.date&&d.period_start<=f.date&&f.date<=d.period_end)||drafts[0];
  const target=f.into_sheet===''?(fit?String(fit.id):'new'):f.into_sheet;
- const add=async()=>{E('');try{await api(`supervisor-expenses/bills/${b.id}/add`,{...f,into_sheet:target==='new'?'':target});changed()}catch(x:any){E(x.message)}};
+ const late=target.startsWith('line:');
+ const add=async()=>{E('');try{if(late)await api(`supervisor-expenses/bills/${b.id}/attach`,{line:Number(target.slice(5))});else await api(`supervisor-expenses/bills/${b.id}/add`,{...f,into_sheet:target==='new'?'':target});changed()}catch(x:any){E(x.message)}};
  const src=`/api/supervisor-expenses/bills/${b.id}/file`;
  return <div className="billcard">
   <button className="billthumb" onClick={()=>Big(true)} title="Open the photo large">{/\.pdf$/i.test(b.name)?<span>PDF</span>:<img src={src} alt={b.name} loading="lazy"/>}</button>
@@ -379,30 +393,39 @@ function BillCard({b,opts,drafts,changed}:any){
     <L label="Amount (₹)"><input inputMode="decimal" value={f.amount} onChange={e=>F({...f,amount:e.target.value})} placeholder="0"/></L>
     <L label="What for (optional)"><input value={f.description} onChange={e=>F({...f,description:e.target.value})} placeholder="e.g. Sanpada to Panvel"/></L>
     <L label="Paid by (optional)"><select value={f.payment_mode} onChange={e=>F({...f,payment_mode:e.target.value})}><option value="">Supervisor (own money)</option>{opts.payment_modes.map((c:string)=><option key={c}>{c}</option>)}</select></L>
-    <L label="Add to sheet"><select value={target} onChange={e=>F({...f,into_sheet:e.target.value})}>{drafts.map((d:any)=><option key={d.id} value={d.id}>Draft {ddmmyyyy(d.period_start)} – {ddmmyyyy(d.period_end)}</option>)}<option value="new">New sheet for this date</option></select></L>
+    <L label="Add to sheet"><select value={target} onChange={e=>F({...f,into_sheet:e.target.value})}>{drafts.map((d:any)=><option key={d.id} value={d.id}>Draft {ddmmyyyy(d.period_start)} – {ddmmyyyy(d.period_end)}</option>)}<option value="new">New sheet for this date</option>
+     {awaited.length>0&&<optgroup label="Bill for an expense already entered (waiting for its bill)">{awaited.map((a:any)=><option key={a.id} value={'line:'+a.id}>{ddmmyyyy(a.date)} · {a.description||a.categories} · {inr(a.total)} ({a.state})</option>)}</optgroup>}</select></L>
    </div>
+   {late&&<Note>This photo is filed as the bill for that expense. Its amount and any approval or payment stay as they are; the fields above are not used.</Note>}
    <ErrorText e={err}/>
-   {skip===null?<div className="row gap"><button className="primary small" onClick={add}><Plus size={13}/>Add to sheet</button><button className="soft small" onClick={()=>S('')}>Don't add</button></div>
+   {skip===null?<div className="row gap"><button className="primary small" onClick={add}><Plus size={13}/>{late?'File as its bill':'Add to sheet'}</button><button className="soft small" onClick={()=>S('')}>Don't add</button></div>
     :<div className="row gap"><input className="grow" autoFocus value={skip} onChange={e=>S(e.target.value)} placeholder="Why? e.g. duplicate, already on the paper sheet, not a bill"/><button className="soft small" onClick={async()=>{E('');try{await api(`supervisor-expenses/bills/${b.id}/skip`,{note:skip});changed()}catch(x:any){E(x.message)}}}>Confirm</button><button className="textbtn small" onClick={()=>S(null)}>Back</button></div>}
   </div>
   {big&&<Modal title={b.name} sub={b.sup_name} onClose={()=>Big(false)} wide><div className="pad billbig">{/\.pdf$/i.test(b.name)?<iframe src={src} title={b.name}/>:<img src={src} alt={b.name}/>}</div></Modal>}
  </div>;
 }
 
-export function BillPhotos({opts,canWrite,changed}:any){
+export function BillPhotos({opts,canWrite,changed,open}:any){
  const [sup,Sup]=useState(0),[up,Up]=useState(false),[note,N]=useState('');
  const [list,err,load]=useLoad<any>('supervisor-expenses/bills'+(sup?'?supervisor='+sup:''),[sup]);
+ const [aw,,loadAw]=useLoad<any>('supervisor-expenses/bills-awaited'+(sup?'?supervisor='+sup:''),[sup]);
+ const awaited=aw?.items||[];
  const items=list?.items||[];
  const todo=items.filter((x:any)=>x.status==='To check');
  const done=items.filter((x:any)=>x.status!=='To check');
  const sups=[...new Set(todo.map((x:any)=>x.supervisor))] as number[];
  const [drafts,setDrafts]=useState<any>({});
  useEffect(()=>{sups.forEach(s=>{if(!drafts[s])api(`supervisor-expenses/bills/drafts?supervisor=${s}`).then(r=>setDrafts((d:any)=>({...d,[s]:r.items}))).catch(()=>{})})},[list]);
- const refresh=async()=>{setDrafts({});await load();changed&&changed()};
+ const refresh=async()=>{setDrafts({});await Promise.all([load(),loadAw()]);changed&&changed()};
  return <Section title="Bill photos from supervisors" sub="Upload the photos a supervisor sends on WhatsApp (tickets, receipts, app screenshots). FieldLedger reads printed bills and suggests the date and amount; handwritten slips you type in. Nothing is added to a sheet until you press “Add to sheet”."
   actions={<>{canWrite&&<button className="primary" onClick={()=>Up(true)}><Upload size={15}/>Upload bill photos</button>}<select value={sup} onChange={e=>Sup(Number(e.target.value))} aria-label="Supervisor"><option value={0}>All supervisors</option>{opts.supervisors.map((x:any)=><option key={x.id} value={x.id}>{x.name}</option>)}</select></>}>
   <ErrorText e={err}/>{note&&<Note>{note}</Note>}
-  {todo.length?<div className="billlist">{todo.map((b:any)=><BillCard key={b.id} b={b} opts={opts} drafts={drafts[b.supervisor]||[]} changed={refresh}/>)}</div>
+  {awaited.length>0&&<details className="billdone" open><summary><b>Bills still awaited ({awaited.length})</b> · expenses entered or paid before their bill came</summary>
+   <DataTable search={false} rows={awaited} onRow={open?(r:any)=>open(r.sheet):undefined} cols={[{key:'name',label:'Supervisor',render:(r:any)=><>{r.name}<small>{r.supervisor_code}</small></>},{key:'date',label:'Expense date',date:true},
+    {key:'description',label:'For',render:(r:any)=><>{r.description||'—'}<small>{r.categories}{r.note?' · '+r.note:''}</small></>},{key:'total',label:'Amount',money:true},{key:'state',label:'Sheet',render:(r:any)=><>{r.state}<small>{ddmmyyyy(r.period_start)} – {ddmmyyyy(r.period_end)}</small></>},
+    {key:'days',label:'Waiting',render:(r:any)=><span className={r.days>7?'warn':''}>{r.days} day{r.days===1?'':'s'}</span>,num:true}]}/>
+   <p className="muted small">When the bill comes, upload its photo and choose the expense under “Bill for an expense already entered”, or open the sheet and press “Bill received” on the line.</p></details>}
+  {todo.length?<div className="billlist">{todo.map((b:any)=><BillCard key={b.id} b={b} opts={opts} drafts={drafts[b.supervisor]||[]} awaited={awaited.filter((a:any)=>a.supervisor===b.supervisor)} changed={refresh}/>)}</div>
    :<p className="muted">{items.length?'All photos are dealt with.':'No bill photos yet. Press “Upload bill photos” when a supervisor sends photos instead of a filled paper form.'}</p>}
   {done.length>0&&<details className="billdone"><summary>{done.length} photo{done.length===1?'':'s'} already dealt with</summary>
    <DataTable search={false} rows={done} cols={[{key:'sup_name',label:'Supervisor'},{key:'name',label:'Photo',render:(r:any)=><a href={`/api/supervisor-expenses/bills/${r.id}/file`} target="_blank" rel="noopener">{r.name}</a>},
