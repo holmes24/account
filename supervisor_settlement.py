@@ -15,6 +15,10 @@ records how much of it this sheet uses (fs_adjust), so the rest stays outstandin
 A company QR payment made directly (for example the hotel paid by QR) is entered on the sheet the same way.
 Lines whose "who paid" is the company QR are also counted as paid by company.
 
+"Pay now" pays a supervisor straight away, before the sheet is approved (for example cash on the spot).
+It is recorded as an advance that is taken off this sheet at once, so the sheet still goes through
+approval, the Signatory sees what was already paid, and only the rest is paid after approval.
+
 The last paid expense of the supervisor (date, amount, period) is shown on every sheet, from the payments
 recorded here, or typed in from the paper file while older payments are not in the app.
 """
@@ -48,6 +52,13 @@ def migrate(db):
         db.execute("ALTER TABLE fs_expense_sheet ADD COLUMN last_paid TEXT NOT NULL DEFAULT ''")
     if "hold_ref" not in {r["name"] for r in db.execute("PRAGMA table_info(fs_adjust)")}:
         db.execute("ALTER TABLE fs_adjust ADD COLUMN hold_ref INTEGER REFERENCES fs_adjust")
+    adv_cols = {r["name"] for r in db.execute("PRAGMA table_info(fs_advance)")}
+    if "mode" not in adv_cols:
+        # Older advances keep a blank mode: how they were paid is in "paid from".
+        db.execute("ALTER TABLE fs_advance ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
+    if "instant_sheet" not in adv_cols:
+        # The sheet a "Pay now" payment was made against. No foreign key, so deleting or merging a sheet never fails on it.
+        db.execute("ALTER TABLE fs_advance ADD COLUMN instant_sheet INTEGER")
 
 
 def _d(x):
@@ -117,8 +128,10 @@ def add_advance(db, u, p):
     when = day(p.get("date") or "")
     amt = amount(str(p.get("amount") or "").replace(",", "").replace("₹", "").strip() or "0", positive=True)
     reference = clean(p.get("reference"), 100)
+    import supervisor_payments as sp
+    mode = sp.pay_mode(p.get("mode")) if p.get("mode") else ""
     aid = insert(db, "fs_advance", supervisor=sup["id"], date=when, amount=fmt(amt), paid_from=clean(p.get("paid_from"), 60),
-                 reference=reference, note=clean(p.get("note"), 500), author=u["id"], created=now())
+                 reference=reference, note=clean(p.get("note"), 500), author=u["id"], created=now(), mode=mode)
     audit(db, u["id"], "Recorded advance given to field supervisor", "fs_advance", aid,
           f"{sup['code']} {sup['name']} · {_inr(amt)} on {_ddmm(when)}" + (f" · ref {reference}" if reference else ""))
     return dict(id=aid)
@@ -213,9 +226,13 @@ def figures(db, s, checks, light=False):
         cuts += n
         cut_lines.append(dict(line=x["id"], date=x["date"], description=x["description"], cuts=c, total=fmt(n),
                               reason=(x.get("details") or {}).get("cut_reason") or ""))
-    adj = rows(db, "SELECT j.*,a.date advance_date,a.reference advance_ref,coalesce(p.name,'') author_name FROM fs_adjust j "
+    adj = rows(db, "SELECT j.*,a.date advance_date,a.reference advance_ref,a.mode advance_mode,a.paid_from advance_from,"
+                   "a.instant_sheet,coalesce(p.name,'') author_name FROM fs_adjust j "
                    "LEFT JOIN fs_advance a ON a.id=j.advance LEFT JOIN person p ON p.id=j.author WHERE j.sheet=? ORDER BY j.kind,j.date,j.id", (s["id"],))
+    for x in adj:
+        x["paid_now"] = x["kind"] == "advance" and x.get("instant_sheet") == s["id"]
     adv = sum((_d(x["amount"]) for x in adj if x["kind"] == "advance"), Decimal(0))
+    paid_now = sum((_d(x["amount"]) for x in adj if x["paid_now"]), Decimal(0))
     qr_entered = sum((_d(x["amount"]) for x in adj if x["kind"] == "qr"), Decimal(0))
     hold = sum((_d(x["amount"]) for x in adj if x["kind"] == "hold"), Decimal(0))
     release = sum((_d(x["amount"]) for x in adj if x["kind"] == "release"), Decimal(0))
@@ -226,7 +243,7 @@ def figures(db, s, checks, light=False):
     last = None if light else last_paid(db, s)
     open_adv = [] if light else advances(db, dict(role="Accounts"), s["supervisor"], open_only=True)
     holds = [] if light else open_holds(db, s["supervisor"], s["id"])
-    return dict(claimed=fmt(claimed), deductions=fmt(cuts), cut_lines=cut_lines, passed=fmt(passed), advance=fmt(adv),
+    return dict(claimed=fmt(claimed), deductions=fmt(cuts), cut_lines=cut_lines, passed=fmt(passed), advance=fmt(adv), paid_now=fmt(paid_now),
                 hold=fmt(hold), release=fmt(release), open_holds=holds,
                 open_hold_total=fmt(sum((_d(h["left"]) for h in holds), Decimal(0))),
                 qr_lines=fmt(qr_lines), qr_entered=fmt(qr_entered), company_qr=fmt(qr_lines + qr_entered), adjustments=adj,
@@ -325,3 +342,78 @@ def set_last_paid(db, u, sheet_id, p):
     db.execute("UPDATE fs_expense_sheet SET last_paid=? WHERE id=?", (json.dumps(rec), sheet_id))
     return _bump_history(db, u, sheet_id, "Last paid expense noted",
                          f"Paid {_ddmm(rec['date'])}, {_inr(rec['amount'])}" + (f", for {_ddmm(rec['period_start'])} to {_ddmm(rec['period_end'])}" if rec.get("period_start") else ""))
+
+
+# ---------------- Pay now: pay before the sheet is approved ----------------
+
+def pay_now(db, u, sheet_id, p):
+    """Pay the supervisor straight away against a draft sheet or one waiting for approval.
+    Recorded as an advance taken off this sheet at once: the payable drops by the amount, the sheet still
+    needs approval, and only the rest is paid after approval. Bank needs the bank account and UTR;
+    Cash and UPI take an optional reference."""
+    import supervisor_expenses as se
+    import supervisor_payments as sp
+    from datetime import date as _date
+    se.writer(u)
+    s = se._sheet_row(db, sheet_id)
+    if p.get("version") is not None:
+        require(int(p["version"]) == s["version"], "This sheet changed since you opened it. Reload and try again.")
+    st = s.get("status") or "Draft"
+    require(st != "Approved", "This sheet is already approved. Record the payment under “Approval and payment” instead.")
+    require(st in ("Draft", "Submitted"), "This sheet is rejected. Nothing can be paid on it.")
+    mode = sp.pay_mode(p.get("mode"))
+    when = day(p.get("date") or "")
+    require(when <= _date.today().isoformat(), "The paid date cannot be in the future.")
+    raw = str(p.get("amount") or "").replace(",", "").replace("₹", "").strip()
+    amt = amount(raw or "0", positive=True)
+    room = _d(se.detail(db, u, sheet_id)["settlement"]["net"])
+    require(room > 0, "Nothing is payable on this sheet yet. Enter the bills first.")
+    require(amt <= room, f"{_inr(amt)} is more than the {_inr(room)} payable on this sheet now.")
+    paid_from = clean(p.get("paid_from"), 60)
+    note = clean(p.get("note"), 300)
+    if mode == "Bank":
+        require(s.get("beneficiary"), "Choose the supervisor's bank account (Approval and payment, below) before paying by bank transfer.")
+        b = one(db, "SELECT name,account_no FROM beneficiary WHERE id=?", (s["beneficiary"],))
+        ref = sp._utr(p.get("reference"))
+        to = f"{b['name']} ····{(b['account_no'] or '')[-4:]}"
+    else:
+        ref = sp.optional_ref(p.get("reference"))
+        to = s["name"]
+    if ref:
+        clash = db.execute("SELECT 1 FROM fs_advance WHERE reference=? AND cancelled IS NULL UNION SELECT 1 FROM fs_payment WHERE utr=? AND reversed IS NULL",
+                           (ref, ref)).fetchone()
+        require(not clash, f"Reference {ref} is already recorded. Check the reference.")
+    how = sp.MODES[mode]
+    aid = insert(db, "fs_advance", supervisor=s["supervisor"], date=when, amount=fmt(amt), paid_from=paid_from, reference=ref,
+                 note=(f"Paid now against sheet {_ddmm(s['period_start'])} to {_ddmm(s['period_end'])}, to {to}" + (f". {note}" if note else "")),
+                 author=u["id"], created=now(), mode=mode, instant_sheet=sheet_id)
+    jid = insert(db, "fs_adjust", sheet=sheet_id, kind="advance", advance=aid, date=when, amount=fmt(amt), reference=ref,
+                 note=note, author=u["id"], created=now())
+    audit(db, u["id"], "Paid field supervisor before approval", "fs_advance", aid, f"{s['supervisor_code']} {s['name']} · {_inr(amt)} {how}")
+    out = _bump_history(db, u, sheet_id, "Paid now, before approval",
+                        f"{_inr(amt)} paid {_ddmm(when)} by {how.lower() if mode == 'Cash' else how} to {to}" + (f", ref {ref}" if ref else "")
+                        + (f" from {paid_from}" if paid_from else "") + f". Taken off this sheet; {_inr(room - amt)} left to approve and pay."
+                        + (f" {note}" if note else ""))
+    out.update(advance=aid, adjustment=jid)
+    return out
+
+
+def undo_pay_now(db, u, aid, p):
+    """Cancel a "Pay now" entry made by mistake (wrong amount, entered twice). Only before approval."""
+    import supervisor_expenses as se
+    se.writer(u)
+    a = one(db, "SELECT * FROM fs_advance WHERE id=?", (aid,))
+    require(a["instant_sheet"], "This is an ordinary advance. Cancel it in the advances list.")
+    require(not a["cancelled"], "This payment is already cancelled.")
+    s = se._sheet_row(db, a["instant_sheet"])
+    require((s.get("status") or "Draft") in ("Draft", "Submitted"),
+            "The sheet is already approved. Return it to draft first, with the reason.")
+    reason = clean(p.get("reason"), 500)
+    require(len(reason) >= 5, "Give the reason for cancelling this payment (for example, entered twice).")
+    require(not db.execute("SELECT 1 FROM fs_advance_back WHERE advance=?", (aid,)).fetchone(), "Part of this money is recorded as returned. Remove that first.")
+    require(not db.execute("SELECT 1 FROM fs_adjust WHERE advance=? AND sheet!=?", (aid, s["id"])).fetchone(),
+            "This money is now taken off another sheet. Remove it there first.")
+    db.execute("DELETE FROM fs_adjust WHERE advance=?", (aid,))
+    db.execute("UPDATE fs_advance SET cancelled=?,cancel_reason=? WHERE id=?", (now(), reason, aid))
+    audit(db, u["id"], "Cancelled pay-now payment", "fs_advance", aid, f"{_inr(a['amount'])} on {_ddmm(a['date'])}: {reason}")
+    return _bump_history(db, u, s["id"], "Pay-now payment cancelled", f"{_inr(a['amount'])} of {_ddmm(a['date'])} put back on the sheet: {reason}")

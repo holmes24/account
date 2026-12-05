@@ -366,6 +366,34 @@ def build_router(user):
         with transaction() as db:
             return sb.reopen(db, u, bid)
 
+    # Bills that arrive later: "bill to come" on a line, and photos attached at any step (amounts never change).
+    @r.get("/supervisor-expenses/bills-due")
+    def fs_bills_due(supervisor: int = 0, u=Depends(user)):
+        with connect() as db:
+            return {"items": sb.waiting(db, u, supervisor)}
+
+    @r.post("/supervisor-expenses/lines/{line_id}/bill")
+    def fs_line_bill(line_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return sb.set_line_bill(db, u, line_id, p)
+
+    @r.post("/supervisor-expenses/{sheet_id}/attach-bill")
+    async def fs_attach_bill(sheet_id: int, line: int = Form(0), file: UploadFile = File(...), u=Depends(user)):
+        raw = await file.read(sb.MAX_BYTES + 1)
+        with transaction() as db:
+            return sb.attach(db, u, sheet_id, line or None, file.filename, raw)
+
+    # Pay now: pay before the sheet is approved (kept as an advance taken off the sheet at once).
+    @r.post("/supervisor-expenses/{sheet_id}/pay-now")
+    def fs_pay_now(sheet_id: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.pay_now(db, u, sheet_id, p)
+
+    @r.post("/supervisor-expenses/advances/{aid}/undo-pay-now")
+    def fs_undo_pay_now(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.undo_pay_now(db, u, aid, p)
+
     @r.get("/supervisor-expenses/advances")
     def fs_advances(supervisor: int = 0, open: str = "", u=Depends(user)):
         with connect() as db:
@@ -410,14 +438,14 @@ def build_router(user):
     import supervisor_payments as sp
 
     @r.get("/supervisor-payments")
-    def fs_pay_list(start: str = "", end: str = "", search: str = "", pc: str = "", reversed: str = "", u=Depends(user)):
+    def fs_pay_list(start: str = "", end: str = "", search: str = "", pc: str = "", reversed: str = "", mode: str = "", u=Depends(user)):
         with connect() as db:
-            return sp.listing(db, u, start, end, search, pc, reversed == "1")
+            return sp.listing(db, u, start, end, search, pc, reversed == "1", mode)
 
     @r.get("/supervisor-payments/xlsx")
-    def fs_pay_xlsx(start: str = "", end: str = "", search: str = "", pc: str = "", u=Depends(user)):
+    def fs_pay_xlsx(start: str = "", end: str = "", search: str = "", pc: str = "", mode: str = "", u=Depends(user)):
         with connect() as db:
-            raw = sp.xlsx(db, u, start=start, end=end, search=search, pc=pc)
+            raw = sp.xlsx(db, u, start=start, end=end, search=search, pc=pc, mode=mode)
         return _file(raw, "Paid-supervisor-expenses.xlsx")
 
     @r.get("/supervisor-payments/counts")

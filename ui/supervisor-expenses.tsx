@@ -6,6 +6,7 @@ import {DataTable,useLoad,Section,Note,ErrorText,Busy,L,inr,stamp,ddmmyyyy,Pill}
 import {FieldTeam} from './field-team';
 import {PayPanel,StatePill,STATE_LABEL} from './supervisor-pay';
 import {Settlement,AdvancesSection} from './supervisor-settlement';
+import {BillCell,SheetPhotos,BillsDue} from './supervisor-late-bills';
 
 /* Field supervisor expense sheets, entered by hand from the paper form. */
 const today=()=>{const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')};
@@ -186,16 +187,19 @@ function SheetView({id,opts,close,changed,addBill,canWrite,upload,compare,reopen
     {s.checks?.flagged>0&&<Note kind="warn">{s.checks.flagged} line{s.checks.flagged===1?' needs':'s need'} checking: see the “Check” column. Nothing is deducted until you enter it: press “Correct this sheet” and type the cut in the Less box under the amount.{s.checks.provisional?' Some rules are still waiting for Signatory approval in Rate master.':''}</Note>}
     {s.overlaps?.length>0&&<Note kind="warn"><b>{s.name} has another sheet for overlapping dates: {s.overlaps.map((o:any)=>`${ddmmyyyy(o.period_start)} to ${ddmmyyyy(o.period_end)}`).join(', ')}.</b> Merge them below so the same expenses are not paid twice.</Note>}
     {s.note&&<Note>{s.note}</Note>}
+    {s.bills_due>0&&<Note kind="warn">{s.bills_due} bill{s.bills_due===1?' is':'s are'} still to come (see the Bill column below). The sheet can still be approved and paid; attach each bill when it arrives.</Note>}
     <Settlement s={s} id={id} canWrite={canWrite} changed={async()=>{await load();changed()}}/>
     <PayPanel s={s} id={id} user={user} canWrite={canWrite} compare={compare} changed={async()=>{await load();changed()}}/>
     <h3 className="mt">Expense lines</h3>
-    <div className="dt-wrap fs-sheet"><table className="dt"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th></tr></thead>
+    <div className="dt-wrap fs-sheet"><table className="dt"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th><th>Bill</th></tr></thead>
      <tbody>{s.lines.map((l:any)=>{const ck=(s.checks?.lines?.[l.id]||[]);const extra=[l.details?.km&&l.details.km+' km',l.details?.qty&&'qty '+l.details.qty,l.details?.separate_auto&&'separate auto'].filter(Boolean).join(' · ');
       const flags=ck.flatMap((c:any)=>[...(Number(c.over)>0&&!l.details?.cuts?.[c.category]?[`${c.category}: Rate master allows ${inr(c.eligible)}, so it suggests cutting ${inr(c.over)}`]:[]),...c.issues]);
       const ADV='Auto was not paid by QR (QR is preferred).';const real=flags.filter((f:string)=>f!==ADV);
       return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><b>{inr(l.total)}</b>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
-      <td className="fs-check">{real.length?real.map((t:string,k:number)=><span key={k} className="fs-flag">⚠ {t}</span>):<span className="fs-ok">✓ OK</span>}{flags.includes(ADV)&&<small className="muted">Paid in cash, not QR</small>}</td></tr>})}</tbody>
-     <tfoot><tr><td></td><td><b>Total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td></tr></tfoot></table></div>
+      <td className="fs-check">{real.length?real.map((t:string,k:number)=><span key={k} className="fs-flag">⚠ {t}</span>):<span className="fs-ok">✓ OK</span>}{flags.includes(ADV)&&<small className="muted">Paid in cash, not QR</small>}</td>
+      <td><BillCell l={l} sheet={id} canWrite={canWrite} changed={async()=>{await load();changed()}}/></td></tr>})}</tbody>
+     <tfoot><tr><td></td><td><b>Total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td><td></td></tr></tfoot></table></div>
+    <SheetPhotos s={s} id={id} canWrite={canWrite} changed={async()=>{await load();changed()}}/>
     <h3 className="mt">Category totals</h3>
     <div className="fs-cats">{used.map((c:string)=><div key={c} className={Number(s.category_totals[c])>0?'':'muted'}><span>{c}</span><b>{inr(s.category_totals[c])}</b></div>)}<div className="fs-grand"><span>Grand total</span><b>{inr(s.total)}</b></div></div>
     {canWrite&&s.pay?.status==='Draft'&&<MergeOrDelete s={s} id={id} changed={changed} close={close} open={reopen}/>}
@@ -320,9 +324,10 @@ export function SupervisorExpenses({user}:any){
     {key:'period_start',label:'Expense period',render:(r:any)=><span className="nowrap">{ddmmyyyy(r.period_start)}<small>to {ddmmyyyy(r.period_end)}</small></span>},
     {key:'total',label:'Claimed',money:true},{key:'deductions',label:'Less',render:(r:any)=>{const cut=Number(r.deductions),adv=Number(r.advance)+Number(r.company_paid);return cut+adv>0?<span className="nowrap">− {inr(String(cut+adv))}<small>{[cut>0&&'cuts '+inr(r.deductions),adv>0&&'advance/QR '+inr(String(adv))].filter(Boolean).join(' · ')}</small></span>:'—'},num:true},{key:'payable',label:'Payable',money:true},
     {key:'state',label:'Approval / payment',render:(r:any)=><><StatePill state={r.state}/>{r.state==='Part paid'&&<small>{inr(r.balance)} still to pay</small>}</>},
-    {key:'flagged',label:'To check',render:(r:any)=><>{r.flagged>0?<span className="pill amber">{r.flagged} line{r.flagged===1?'':'s'}</span>:<span className="pill good">All OK</span>}{r.open_uploads>0&&<small className="warn">Supervisor's sheet to compare</small>}{r.overlaps>0&&<small className="warn">Dates overlap another sheet: open to merge</small>}</>}]}
+    {key:'flagged',label:'To check',render:(r:any)=><>{r.flagged>0?<span className="pill amber">{r.flagged} line{r.flagged===1?'':'s'}</span>:<span className="pill good">All OK</span>}{r.open_uploads>0&&<small className="warn">Supervisor's sheet to compare</small>}{r.bills_due>0&&<small className="warn">{r.bills_due} bill{r.bills_due===1?'':'s'} to come</small>}{r.overlaps>0&&<small className="warn">Dates overlap another sheet: open to merge</small>}</>}]}
     empty={canWrite?'No expense sheets yet. Press “Enter bill” to type in a supervisor’s paper form; the supervisor is added the first time.':'No expense sheets yet.'}/>
   </Section>
+  <BillsDue key={String(list?.items?.length)+':'+sum((list?.items||[]).map((x:any)=>String(x.bills_due||0)))} open={(sid:number)=>M({type:'sheet',id:sid})}/>
   <BillPhotos opts={opts} canWrite={canWrite} changed={refresh}/>
   <AdvancesSection canWrite={canWrite} supervisors={opts.supervisors}/>
   {(ups?.items||[]).length>0&&<Section title="Uploaded supervisor sheets" sub="Excel sheets sent by supervisors, compared line by line with the bills entered here. Open one marked “To decide” to make the final sheet.">

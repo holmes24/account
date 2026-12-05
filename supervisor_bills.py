@@ -5,6 +5,10 @@ The accountant uploads the photos for a supervisor. FieldLedger reads each photo
 expense sheet by itself: the accountant checks each photo, corrects the suggestion and presses
 "Add to sheet", which adds one line to the supervisor's draft sheet with the photo linked to it.
 Handwritten slips and Marathi/Hindi print are usually not readable; then the accountant types the figures.
+
+Bills that arrive later: a line can be marked "Bill to come" when the supervisor is paid before the bill
+is in hand. When the bill arrives, its photo is attached to the line (or to the sheet), even after the sheet
+is approved or paid. Attaching a bill never changes an amount; it is kept in the sheet's history.
 """
 import hashlib
 import io
@@ -12,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-from database import DATA, audit, clean, day, insert, now, one, require, rows
+from database import DATA, audit, clean, day, fmt, insert, now, one, require, rows
 import supervisor_expenses as se
 
 SCHEMA = """
@@ -29,6 +33,11 @@ MAX_BYTES = 15 * 1024 * 1024
 
 def migrate(db):
     db.executescript(SCHEMA)
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(fs_expense_line)")}
+    # bill_status: '' (nothing to track), 'To come' (bill not received yet), 'Received' (arrived later).
+    for name in ("bill_status", "bill_note"):
+        if name not in cols:
+            db.execute(f"ALTER TABLE fs_expense_line ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
 
 # Words on common bills -> expense category used on the paper form.
@@ -183,3 +192,101 @@ def reopen(db, u, bid):
     require(b["status"] == "Not added", "Only a photo marked not added can be put back to check.")
     db.execute("UPDATE fs_bill SET status='To check', note='', done_by=NULL, done_at=NULL WHERE id=?", (bid,))
     return dict(ok=True)
+
+
+# ---------------- Bills that arrive later ----------------
+
+BILL_STATES = {"To come": "Bill to come", "Received": "Bill received", "": "Bill not tracked"}
+
+
+def _line_and_sheet(db, line_id):
+    line = one(db, "SELECT * FROM fs_expense_line WHERE id=?", (int(line_id),))
+    return line, se._sheet_row(db, line["sheet"])
+
+
+def _bump(db, u, sheet_id, event, detail):
+    db.execute("UPDATE fs_expense_sheet SET version=version+1,modified=? WHERE id=?", (now(), sheet_id))
+    version = one(db, "SELECT version FROM fs_expense_sheet WHERE id=?", (sheet_id,))["version"]
+    se._history(db, u, sheet_id, version, event, detail)
+    return dict(id=sheet_id, version=version)
+
+
+def set_line_bill(db, u, line_id, p):
+    """Mark a line "Bill to come", "Received" (paper bill in hand, no photo) or clear it. Allowed at every step,
+    including after approval and payment, because it never changes an amount."""
+    se.writer(u)
+    line, s = _line_and_sheet(db, line_id)
+    status = clean(p.get("status"), 20)
+    require(status in BILL_STATES, "Choose: bill to come, bill received, or not needed.")
+    note = clean(p.get("note"), 300)
+    if status == "":
+        require(line["bill_status"], "This line is not waiting for a bill.")
+        require(len(note) >= 3, "Say why the bill is no longer expected (for example: bill not given, amount accepted without it).")
+    db.execute("UPDATE fs_expense_line SET bill_status=?,bill_note=? WHERE id=?", (status, note if status != "" else "", line["id"]))
+    what = {"To come": "Bill to come", "Received": "Bill received", "": "Bill no longer expected"}[status]
+    return _bump(db, u, s["id"], what, f"{se._ddmm(line['date'])} {line['description'] or '-'}" + (f": {note}" if note else "") + ". Amounts not changed.")
+
+
+def attach(db, u, sheet_id, line_id, name, raw):
+    """Attach a bill photo to a line or to the whole sheet, at any step. Amounts never change."""
+    se.writer(u)
+    s = se._sheet_row(db, int(sheet_id))
+    line = None
+    if line_id:
+        line = one(db, "SELECT * FROM fs_expense_line WHERE id=?", (int(line_id),))
+        require(line["sheet"] == s["id"], "That line is on another sheet.")
+    name = Path(str(name or "bill.jpg").replace("\\", "/")).name[:200]
+    ext = Path(name).suffix.lower()
+    require(ext in IMAGES, "Upload a photo (JPG, PNG, WEBP) or a PDF of the bill.")
+    require(0 < len(raw) <= MAX_BYTES, "Each photo must be under 15 MB.")
+    digest = hashlib.sha256(raw).hexdigest()
+    same = db.execute("SELECT b.*,e.period_start,e.period_end FROM fs_bill b LEFT JOIN fs_expense_sheet e ON e.id=b.sheet "
+                      "WHERE b.supervisor=? AND b.digest=?", (s["supervisor"], digest)).fetchone()
+    where = f"line {se._ddmm(line['date'])} {line['description'] or '-'}" if line else "the sheet"
+    if same:
+        same = dict(same)
+        require(same["status"] != "Added", "This photo is already attached" + (
+            f" to the sheet for {se._ddmm(same['period_start'])} to {se._ddmm(same['period_end'])}." if same["period_start"] else "."))
+        bid = same["id"]
+        db.execute("UPDATE fs_bill SET status='Added',sheet=?,line=?,note=?,done_by=?,done_at=? WHERE id=?",
+                   (s["id"], line["id"] if line else None, "Attached later", u["id"], now(), bid))
+    else:
+        target = DATA / "files" / digest
+        if not target.exists():
+            tmp = target.with_suffix(".tmp"); tmp.write_bytes(raw); tmp.replace(target)
+        bid = insert(db, "fs_bill", supervisor=s["supervisor"], name=name, digest=digest, uploaded_by=u["id"], uploaded_at=now(),
+                     text="", guess="{}", status="Added", sheet=s["id"], line=line["id"] if line else None,
+                     note="Attached later", done_by=u["id"], done_at=now())
+    if line and line["bill_status"] == "To come":
+        db.execute("UPDATE fs_expense_line SET bill_status='Received' WHERE id=?", (line["id"],))
+    audit(db, u["id"], "Attached bill photo", "fs_bill", bid, f"{s['name']} · {name} · {where}")
+    out = _bump(db, u, s["id"], "Bill photo attached", f"{name} attached to {where}. Amounts not changed.")
+    out["bill"] = bid
+    return out
+
+
+def photos(db, sheet_id):
+    """Bill photos linked to a sheet: {line id or 0 for the whole sheet: [photos]}."""
+    out = {}
+    for b in rows(db, "SELECT id,name,line,note,uploaded_at,done_at FROM fs_bill WHERE sheet=? AND status='Added' ORDER BY id", (sheet_id,)):
+        out.setdefault(b["line"] or 0, []).append(b)
+    return out
+
+
+def waiting(db, u, supervisor=0):
+    """Every line still waiting for its bill, oldest first, with the sheet's approval and payment state."""
+    se.reader(u)
+    import supervisor_payments as sp
+    sql = ("SELECT l.id line,l.sheet,l.date,l.description,l.amounts,l.bill_note,l.payment_mode,e.name,e.supervisor,s.code supervisor_code,"
+           "e.pc_name,e.ulb,e.period_start,e.period_end FROM fs_expense_line l JOIN fs_expense_sheet e ON e.id=l.sheet "
+           "JOIN fs_supervisor s ON s.id=e.supervisor WHERE l.bill_status='To come'")
+    args = []
+    if supervisor:
+        sql += " AND e.supervisor=?"; args.append(int(supervisor))
+    out = rows(db, sql + " ORDER BY l.date,l.id", args)
+    states = sp.pay_states(db, sorted({x["sheet"] for x in out}))
+    for x in out:
+        x["amounts"] = json.loads(x["amounts"])
+        x["total"] = fmt(sum((se.Decimal(v) for v in x["amounts"].values()), se.Decimal(0)))
+        x["state"] = states[x["sheet"]]["state"]
+    return out

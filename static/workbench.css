@@ -165,3 +165,8 @@ input[list]::-webkit-calendar-picker-indicator{display:none!important}
 .fs-inline{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.fs-inline.col{flex-direction:column;align-items:stretch;margin-top:6px}
 .fs-red{display:block;color:#b42318;font-size:.75rem}.fs-cut span{color:#b42318}.fs-cut input{border-color:#f1b5ae}
 .fs-cutcell{min-width:150px}.fs-cutcell b{color:#b42318;display:block}.fs-cutcell input{width:100%;font-size:12px;padding:3px 6px;margin-top:3px}
+.fs-billcell{display:flex;flex-direction:column;gap:3px;align-items:flex-start;min-width:120px}
+.fs-billcell .pill{gap:3px}
+.fs-photo{display:inline-flex;align-items:center;gap:3px;font-size:.75rem;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fs-attach{display:inline-flex;align-items:center;gap:3px;cursor:pointer}
+.fs-attach.disabled{opacity:.6;pointer-events:none}

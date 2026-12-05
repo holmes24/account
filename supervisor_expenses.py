@@ -543,6 +543,12 @@ def detail(db, u, sheet_id):
     s["others"] = rows(db, "SELECT id,version,period_start,period_end,status FROM fs_expense_sheet WHERE supervisor=? AND id!=? ORDER BY period_start", (s["supervisor"], sheet_id))
     import supervisor_payments
     s["pay"] = supervisor_payments.summary(db, s)
+    import supervisor_bills
+    pics = supervisor_bills.photos(db, sheet_id)
+    for x in s["lines"]:
+        x["photos"] = pics.get(x["id"], [])
+    s["photos"] = pics.get(0, [])
+    s["bills_due"] = sum(1 for x in s["lines"] if x.get("bill_status") == "To come")
     return s
 
 
@@ -660,6 +666,7 @@ def listing(db, u, search="", pc="", supervisor=""):
         f = supervisor_settlement.figures(db, dict(x, lines=lines), c, light=True)
         x.update(company_paid=f["company_qr"], payable=f["payable"], deductions=f["deductions"], advance=f["advance"],
                  over_limit=c["over_limit"], flagged=c["flagged"])
+        x["bills_due"] = sum(1 for l in lines if l.get("bill_status") == "To come")
         x["open_uploads"] = db.execute("SELECT count(*) FROM fs_upload WHERE supervisor=? AND period_start=? AND period_end=? AND status='Open'",
                                        (x["supervisor"], x["period_start"], x["period_end"])).fetchone()[0]
     import supervisor_payments
@@ -761,6 +768,7 @@ def merge_sheets(db, u, source_id, p):
     db.execute(f"UPDATE fs_expense_sheet SET {','.join(sets)} WHERE id=?", (*args, dst["id"]))
     db.execute("UPDATE fs_upload SET sheet=? WHERE sheet=?", (dst["id"], source_id))
     db.execute("UPDATE fs_adjust SET sheet=? WHERE sheet=?", (dst["id"], source_id))
+    db.execute("UPDATE fs_advance SET instant_sheet=? WHERE instant_sheet=?", (dst["id"], source_id))
     version = one(db, "SELECT version FROM fs_expense_sheet WHERE id=?", (dst["id"],))["version"]
     _history(db, u, dst["id"], version, "Merged another supervisor expense sheet into this one",
              dict(merged_from=f"{_ddmm(src['period_start'])} to {_ddmm(src['period_end'])}", period=[start, end], lines=len(lines),
@@ -785,6 +793,7 @@ def delete_sheet(db, u, sheet_id, p):
     require(not db.execute("SELECT 1 FROM fs_adjust WHERE sheet=?", (sheet_id,)).fetchone(),
             "Advances or company QR payments are adjusted on this sheet. Remove them first, so the advance goes back to outstanding.")
     db.execute("UPDATE fs_upload SET sheet=NULL WHERE sheet=?", (sheet_id,))
+    db.execute("UPDATE fs_advance SET instant_sheet=NULL WHERE instant_sheet=?", (sheet_id,))
     db.execute("DELETE FROM fs_expense_line WHERE sheet=?", (sheet_id,))
     db.execute("DELETE FROM fs_expense_history WHERE sheet=?", (sheet_id,))
     db.execute("DELETE FROM fs_expense_sheet WHERE id=?", (sheet_id,))

@@ -1155,6 +1155,126 @@ class SupervisorExpenses(Base):
         self.assertEqual(self.acct.post(f"/api/supervisor-expenses/{sid}/delete", json=dict(reason="x")).status_code, 400, "Approved sheet cannot be deleted")
         self.assertIn("Waiting for approval", self.ok(self.acct.get("/api/supervisor-payments/counts")))
 
+    def _approved_sheet(self, name, start, end, amounts):
+        a = self.ok(self.acct.post("/api/supervisor-expenses", json=dict(new_supervisor=dict(name=name, pc_name=name + " PC", ulb="Panvel"),
+                                                                         period_start=start, period_end=end,
+                                                                         lines=[dict(date=start, description="bills", amounts=amounts)])))
+        return a["id"]
+
+    def _submit_approve(self, sid):
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/action", json=dict(action="Submit", version=s["version"])))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{sid}/action", json=dict(action="Approve")))
+
+    def test_cash_and_upi_payments_need_no_bank_account(self):
+        sid = self._approved_sheet("Cash Sup", "2026-08-01", "2026-08-03", {"Xerox": "400", "Courier": "200"})
+        self._submit_approve(sid)
+        base = dict(paid_on="2026-08-05", paid_from="Office cash")
+        r = self.acct.post("/api/supervisor-payments", json=dict(base, items=[dict(sheet=sid, utr="CASHBANK1", amount="100")]))
+        self.assertIn("bank account", r.json()["detail"], "A bank transfer still needs the bank account")
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(base, mode="Cash", items=[dict(sheet=sid, amount="250")])))
+        bad = self.acct.post("/api/supervisor-payments", json=dict(base, mode="Cheque", items=[dict(sheet=sid, amount="10")]))
+        self.assertEqual(bad.status_code, 400)
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(base, mode="UPI", items=[dict(sheet=sid, utr="UPI 6123 4567 8901", amount="300")])))
+        dup = self.acct.post("/api/supervisor-payments", json=dict(base, mode="UPI", items=[dict(sheet=sid, utr="upi612345678901", amount="10")]))
+        self.assertIn("already recorded", dup.json()["detail"], "A UPI reference cannot be used twice")
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual((s["pay"]["state"], s["pay"]["balance"]), ("Part paid", "50"))
+        modes = sorted((x["mode"], x["utr"], x["holder"], x["account_no"]) for x in s["pay"]["payments"])
+        self.assertEqual(modes, [("Cash", "", "Cash Sup", ""), ("UPI", "UPI612345678901", "Cash Sup", "")])
+        self.assertIn("in cash", s["history"][1]["detail"])
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(base, mode="Cash", items=[dict(sheet=sid, utr="V-17")])))
+        listed = self.ok(self.acct.get("/api/supervisor-payments?search=Cash%20Sup&mode=Cash"))
+        self.assertEqual((listed["count"], listed["total"]), (2, "300"))
+        self.assertEqual(self.acct.get("/api/supervisor-payments/xlsx?mode=UPI").status_code, 200)
+        cash = next(x for x in listed["items"] if x["utr"] == "")
+        self.ok(self.acct.post(f"/api/supervisor-payments/{cash['id']}/reverse", json=dict(reason="counted wrongly")))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual((s["pay"]["state"], s["pay"]["balance"]), ("Part paid", "250"))
+        self.assertIn("Cash", s["history"][0]["detail"])
+
+    def test_pay_now_before_approval(self):
+        sid = self._approved_sheet("Quick Sup", "2026-07-01", "2026-07-05", {"Hotel / Lodge": "1500", "Xerox": "100"})
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        over = self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now", json=dict(mode="Cash", date="2026-07-05", amount="1601"))
+        self.assertIn("more than", over.json()["detail"])
+        self.assertIn("bank account", self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now",
+                                                     json=dict(mode="Bank", date="2026-07-05", amount="100", reference="QUICKUTR1")).json()["detail"])
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now",
+                                        json=dict(mode="Cash", date="2999-01-01", amount="100")).status_code, 400, "Not in the future")
+        r = self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now", json=dict(mode="Cash", date="2026-07-05", amount="1000", version=s["version"])))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual((s["settlement"]["paid_now"], s["settlement"]["payable"]), ("1000", "600"))
+        self.assertTrue(s["settlement"]["adjustments"][0]["paid_now"])
+        self.assertEqual(s["settlement"]["adjustments"][0]["advance_mode"], "Cash")
+        self.assertIn("before approval", s["history"][0]["event"])
+        # Waiting for approval: more can still be paid now; the Signatory approves only what is left.
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/action", json=dict(action="Submit", version=s["version"])))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now", json=dict(mode="UPI", date="2026-07-06", amount="200", reference="UPIQUICK01")))
+        mistake = self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now", json=dict(mode="UPI", date="2026-07-06", amount="50")))
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/advances/{mistake['advance']}/undo-pay-now", json=dict(reason="x")).status_code, 400)
+        self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{mistake['advance']}/undo-pay-now", json=dict(reason="entered twice")))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{sid}/action", json=dict(action="Approve")))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual((s["pay"]["approved_amount"], s["pay"]["state"]), ("400", "Unpaid"))
+        self.assertIn("already approved", self.acct.post(f"/api/supervisor-expenses/{sid}/pay-now",
+                                                         json=dict(mode="Cash", date="2026-07-07", amount="10")).json()["detail"])
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-07-08", mode="Cash", items=[dict(sheet=sid)])))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual(s["pay"]["state"], "Paid")
+        advs = self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={s['supervisor']}"))["items"]
+        self.assertEqual(sorted((a["amount"], a["outstanding"], bool(a["cancelled"])) for a in advs),
+                         [("1000", "0", False), ("200", "0", False), ("50", "0", True)])
+        # A sheet paid in full before approval is approved at nil and counts as paid.
+        sid2 = self._approved_sheet("Quick Sup Two", "2026-07-01", "2026-07-02", {"Xerox": "80"})
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid2}/pay-now", json=dict(mode="Cash", date="2026-07-02", amount="80")))
+        self._submit_approve(sid2)
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{sid2}"))["pay"]["state"], "Paid")
+
+    def test_bills_to_come_and_late_bill_photos(self):
+        sid = self._approved_sheet("Late Bill Sup", "2026-06-01", "2026-06-04", {"Hotel / Lodge": "900"})
+        self.ok(self.acct.post("/api/supervisor-expenses", json=dict(supervisor=self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))["supervisor"],
+                                                                    period_start="2026-06-01", period_end="2026-06-04",
+                                                                    lines=[dict(date="2026-06-02", description="bus", amounts={"Travelling": "120"})])))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        hotel = next(x for x in s["lines"] if "Hotel / Lodge" in x["amounts"])
+        bus = next(x for x in s["lines"] if "Travelling" in x["amounts"])
+        self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{hotel['id']}/bill", json=dict(status="To come", note="hotel will send by mail")))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{bus['id']}/bill", json=dict(status="To come")))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        self.assertEqual(s["bills_due"], 2)
+        # Correcting the sheet keeps the "bill to come" marks.
+        lines = [dict(id=x["id"], date=x["date"], description=x["description"], amounts=x["amounts"], details=x["details"], note="checked") for x in s["lines"]]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}", json=dict(version=s["version"], lines=lines)))
+        row = next(x for x in self.ok(self.acct.get("/api/supervisor-expenses?pc=Late%20Bill%20Sup%20PC"))["items"] if x["id"] == sid)
+        self.assertEqual(row["bills_due"], 2)
+        self._submit_approve(sid)
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-06-06", mode="Cash", items=[dict(sheet=sid)])))
+        due = self.ok(self.acct.get("/api/supervisor-expenses/bills-due"))["items"]
+        mine = [x for x in due if x["sheet"] == sid]
+        self.assertEqual([(x["description"], x["state"]) for x in mine], [("bills", "Paid"), ("bus", "Paid")])
+        self.assertEqual(mine[0]["bill_note"], "hotel will send by mail")
+        # The bill arrives after payment: attach it to the line. Amounts and payment stay the same.
+        photo = b"\x89PNG\r\n\x1a\n" + b"late hotel bill"
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/{sid}/attach-bill", data=dict(line=str(hotel["id"])),
+                                        files={"file": ("bill.exe", photo, "application/octet-stream")}).status_code, 400)
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/attach-bill", data=dict(line=str(hotel["id"])), files={"file": ("hotel.png", photo, "image/png")}))
+        again = self.acct.post(f"/api/supervisor-expenses/{sid}/attach-bill", files={"file": ("hotel-again.png", photo, "image/png")})
+        self.assertIn("already attached", again.json()["detail"], "The same photo cannot be attached twice")
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/attach-bill", files={"file": ("all-bills.png", photo + b"2", "image/png")}))
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sid}"))
+        hotel = next(x for x in s["lines"] if x["id"] == hotel["id"])
+        self.assertEqual((hotel["bill_status"], [p["name"] for p in hotel["photos"]]), ("Received", ["hotel.png"]))
+        self.assertEqual([p["name"] for p in s["photos"]], ["all-bills.png"])
+        self.assertEqual((s["total"], s["pay"]["state"], s["pay"]["approved_amount"]), ("1020", "Paid", "1020"))
+        self.assertEqual(self.acct.get(f"/api/supervisor-expenses/bills/{hotel['photos'][0]['id']}/file").status_code, 200)
+        self.assertIn("Amounts not changed", s["history"][1]["detail"])
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/lines/{bus['id']}/bill", json=dict(status="")).status_code, 400, "Reason needed")
+        self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{bus['id']}/bill", json=dict(status="", note="bus ticket lost, accepted")))
+        self.assertFalse([x for x in self.ok(self.acct.get("/api/supervisor-expenses/bills-due"))["items"] if x["sheet"] == sid])
+        self.assertGreaterEqual(self.field.post(f"/api/supervisor-expenses/lines/{bus['id']}/bill", json=dict(status="To come")).status_code, 400,
+                                "Only Accounts or a Signatory can mark bills")
+
     def test_real_settlement_nilesh_wavare_aug_2026(self):
         """The paper settlement of 18-22 Aug 2026: 5872.31 less 418 cuts, less 2000 advance, less 3000 QR = 454.31 (kept exact: rounding is off)."""
         from openpyxl import load_workbook
@@ -1543,6 +1663,14 @@ class Migration(Base):
         con.execute("INSERT INTO line(id,claim,date,category,description,qty,unit_rate,basis,gross) VALUES(1,1,'2025-01-01','Travel','Old','1','0','Claimed amount','123.45')")
         con.execute("INSERT INTO payment(id,type,person,amount,date,ref,purpose) VALUES(1,'Bank payment',1,'123.45','2025-01-05','LEGACY-1','Old')")
         con.execute("INSERT INTO allocation VALUES(1,1,'123.45')")
+        # Supervisor expense tables as they were before payment modes, pay now and bills to come.
+        import supervisor_expenses, supervisor_payments, supervisor_settlement
+        con.executescript(supervisor_expenses.SCHEMA + supervisor_payments.SCHEMA + supervisor_settlement.SCHEMA)
+        con.execute("INSERT INTO fs_supervisor(id,code,name,created,modified) VALUES(1,'FS-0001','Old Sup','2025-01-01','2025-01-01')")
+        con.execute("INSERT INTO fs_expense_sheet(id,supervisor,period_start,period_end,name,created,modified) VALUES(1,1,'2025-01-01','2025-01-02','Old Sup','2025-01-03','2025-01-03')")
+        con.execute("INSERT INTO fs_expense_line(id,sheet,date,amounts,created) VALUES(1,1,'2025-01-01','{\"Xerox\": \"50\"}','2025-01-03')")
+        con.execute("INSERT INTO fs_payment(id,sheet,batch,amount,paid_on,utr,created) VALUES(1,1,'b','50','2025-01-04','OLDUTR01','2025-01-04')")
+        con.execute("INSERT INTO fs_advance(id,supervisor,date,amount,created) VALUES(1,1,'2025-01-01','100','2025-01-01')")
         con.commit()
         con.close()
         original = database.DATA
@@ -1558,6 +1686,9 @@ class Migration(Base):
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self.assertTrue({"scanify_snapshot", "wage_comparison", "policy", "document_meta", "fooding_roster"} <= tables)
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("SELECT mode,utr FROM fs_payment").fetchone()[:], ("Bank", "OLDUTR01"), "Old payments are bank transfers")
+                self.assertEqual(db.execute("SELECT bill_status,bill_note FROM fs_expense_line").fetchone()[:], ("", ""))
+                self.assertEqual(db.execute("SELECT mode,instant_sheet,amount FROM fs_advance").fetchone()[:], ("", None, "100"))
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         finally:
             database.DATA = original

@@ -2,6 +2,7 @@ import React,{useState} from 'react';
 import {Plus,X} from 'lucide-react';
 import {api,Modal} from './lib';
 import {DataTable,useLoad,Section,Note,ErrorText,Busy,L,inr,ddmmyyyy} from './workbench';
+import {modeLabel,MODES} from './supervisor-pay';
 
 /* The settlement at the foot of a supervisor's sheet, worked out the way the accountant writes it on paper:
    Total expense, less deductions, less advance, less company QR payment = payable, "say Rs." in whole rupees. */
@@ -11,12 +12,13 @@ const neg=(v:any)=>Number(v)>0?'− '+inr(v):'₹0';
 
 /** Record an advance given to a field supervisor (cash, GPay, bank). */
 export function AdvanceForm({supervisor,name,close,saved}:any){
- const [p,P]=useState({date:today(),amount:'',paid_from:'',reference:'',note:''});
+ const [p,P]=useState({date:today(),amount:'',mode:'Cash',paid_from:'',reference:'',note:''});
  const [err,E]=useState('');
  return <Modal title={`Advance given to ${name}`} sub="Enter it once here. Adjust it later on the expense sheet it is spent against; what is not adjusted stays outstanding." onClose={close}>
   <div className="pad"><div className="fields">
    <L label="Date given"><input type="date" value={p.date} onChange={e=>P({...p,date:e.target.value})}/></L>
    <L label="Amount (₹)"><input inputMode="decimal" value={p.amount} onChange={e=>P({...p,amount:e.target.value})} placeholder="e.g. 2000"/></L>
+   <L label="How paid"><select value={p.mode} onChange={e=>P({...p,mode:e.target.value})}>{MODES.map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></L>
    <L label="Paid from (optional)"><input value={p.paid_from} onChange={e=>P({...p,paid_from:e.target.value})} placeholder="e.g. YES BANK, GPay, cash"/></L>
    <L label="Reference / UTR (optional)"><input value={p.reference} onChange={e=>P({...p,reference:e.target.value})}/></L>
    <L label="Note (optional)" wide><input value={p.note} onChange={e=>P({...p,note:e.target.value})} placeholder="e.g. for Nagpur trip"/></L>
@@ -28,6 +30,8 @@ export function AdvanceForm({supervisor,name,close,saved}:any){
 /** Settlement block on one sheet. Changes are allowed while the sheet is a draft. */
 export function Settlement({s,id,canWrite,changed}:any){
  const st=s.settlement;const draft=(s.pay?.status||'Draft')==='Draft'&&canWrite;
+ const beforeApproval=['Draft','Submitted'].includes(s.pay?.status||'Draft')&&canWrite;
+ const undoNow=async(a:any)=>{const reason=window.prompt(`Cancel the payment of ${inr(a.amount)} made on ${ddmmyyyy(a.date)}? Only for a wrong entry: the amount goes back on the sheet. Type the reason (for example: entered twice).`);if(!reason)return;await run(`supervisor-expenses/advances/${a.advance}/undo-pay-now`,{reason})};
  const [form,F]=useState<any>(null),[err,E]=useState('');
  const [lp,LP]=useState<any>(null);
  const run=async(path:string,body:any)=>{E('');try{await api(path,{...body,version:s.version});F(null);LP(null);await changed()}catch(x:any){E(x.message)}};
@@ -40,8 +44,9 @@ export function Settlement({s,id,canWrite,changed}:any){
      <tr><td>Total expenses claimed</td><td className="num">{inr(st.claimed)}</td></tr>
      <tr><td>Less deductions <small>(cuts marked on the lines)</small></td><td className={"num"+(Number(st.deductions)>0?" neg":"")}>{neg(st.deductions)}</td></tr>
      <tr className="sub"><td>Passed amount</td><td className="num">{inr(st.passed)}</td></tr>
-     {st.adjustments.map((a:any)=><tr key={a.id}><td>{a.kind==='release'?'Add held amount released':'Less '+({advance:'advance given',qr:'paid by company QR',hold:'amount held back'} as any)[a.kind]} on {ddmmyyyy(a.date)}{a.reference?<small> ({a.reference})</small>:null}{a.kind==='hold'&&a.note?<small> · {a.note}</small>:null}
-      {draft&&<button className="textbtn danger small" title="Remove" onClick={()=>window.confirm('Remove this from the sheet?'+(a.kind==='advance'?' The advance goes back to outstanding.':a.kind==='release'?' The amount goes back to held.':''))&&run(`supervisor-expenses/adjustments/${a.id}/remove`,{})}><X size={12}/></button>}</td><td className={'num'+(a.kind==='release'?'':' neg')}>{a.kind==='release'?'+ '+inr(a.amount):neg(a.amount)}</td></tr>)}
+     {st.adjustments.map((a:any)=><tr key={a.id}><td>{a.paid_now?`Less paid now, before approval (${modeLabel(a.advance_mode).toLowerCase()})`:a.kind==='release'?'Add held amount released':'Less '+({advance:'advance given',qr:'paid by company QR',hold:'amount held back'} as any)[a.kind]} on {ddmmyyyy(a.date)}{a.reference?<small> ({a.reference})</small>:null}{(a.kind==='hold'||a.paid_now)&&a.note?<small> · {a.note}</small>:null}
+      {a.paid_now&&beforeApproval&&<button className="textbtn danger small" title="Cancel this payment (wrong entry)" onClick={()=>undoNow(a)}><X size={12}/></button>}
+      {draft&&!a.paid_now&&<button className="textbtn danger small" title="Remove" onClick={()=>window.confirm('Remove this from the sheet?'+(a.kind==='advance'?' The advance goes back to outstanding.':a.kind==='release'?' The amount goes back to held.':''))&&run(`supervisor-expenses/adjustments/${a.id}/remove`,{})}><X size={12}/></button>}</td><td className={'num'+(a.kind==='release'?'':' neg')}>{a.kind==='release'?'+ '+inr(a.amount):neg(a.amount)}</td></tr>)}
      {Number(st.qr_lines)>0&&<tr><td>Less lines marked “paid by company QR”</td><td className="num neg">{neg(st.qr_lines)}</td></tr>}
      <tr className="sub"><td>Net payable</td><td className="num">{inr(st.net)}</td></tr>
      {Number(st.round_off)!==0&&<tr><td>Rounded off</td><td className="num">{Number(st.round_off)>0?'+ '+inr(st.round_off):'− '+inr(String(-Number(st.round_off)))}</td></tr>}
@@ -113,7 +118,7 @@ export function AdvancesSection({canWrite,supervisors}:any){
   <ErrorText e={err}/>
   <DataTable rows={items} cols={[{key:'supervisor_name',label:'Supervisor',render:(r:any)=><>{r.supervisor_name}<small>{r.supervisor_code} · PC {r.pc_name||'—'}</small></>},
    {key:'date',label:'Given on',date:true},{key:'amount',label:'Amount',money:true},{key:'adjusted',label:'Taken off sheets',money:true},{key:'recovered',label:'Returned',render:(r:any)=>Number(r.recovered)>0?<>{inr(r.recovered)}{(r.returns||[]).map((x:any,i:number)=><small key={i}>{ddmmyyyy(x.date)}{x.mode?' · '+x.mode:''}</small>)}</>:'—',num:true},{key:'outstanding',label:'Still to adjust',money:true},
-   {key:'reference',label:'Reference',render:(r:any)=><>{r.reference||'—'}<small>{[r.paid_from,r.note].filter(Boolean).join(' · ')}</small></>},
+   {key:'reference',label:'Reference',render:(r:any)=><>{r.instant_sheet?<span className="pill blue">Paid now</span>:null} {r.reference||'—'}<small>{[r.mode&&modeLabel(r.mode),r.paid_from,r.note].filter(Boolean).join(' · ')}</small></>},
    {key:'against',label:'Taken off on',render:(r:any)=>r.cancelled?<span className="pill grey">Cancelled: {r.cancel_reason}</span>:(r.against||[]).map((j:any)=><small key={j.sheet}>{inr(j.amount)} on sheet {ddmmyyyy(j.period_start)}–{ddmmyyyy(j.period_end)}</small>)},
    {key:'id',label:'',render:(r:any)=>canWrite&&!r.cancelled?<span className="row gap">{Number(r.outstanding)>0&&<button className="textbtn small" onClick={()=>Ret({adv:r,amount:'',rdate:today(),mode:'',reference:''})}>Money returned</button>}{!(r.against||[]).length&&!Number(r.recovered)&&<Busy cls="textbtn danger small" label="Cancel" run={async()=>{const reason=window.prompt('Cancel this advance entry? Type the reason (for example: entered twice).');if(!reason)return;await api(`supervisor-expenses/advances/${r.id}/cancel`,{reason});await load()}}/>}</span>:null}]}
    empty="No advances outstanding."/>
