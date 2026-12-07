@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS wage_comparison_payee(
 """
 
 CATS = ("h", "s", "l", "d", "m")
-ROLES = {"Worker", "Team", "Contractor", "Photographer", "Local supervisor", "FE", "Scanning", "Other"}
+ROLES = {"Worker", "Team", "Contractor", "Other than contractor", "Photographer", "Local supervisor", "FE", "Scanning", "Other"}
 BASES = {"Per FE unit", "Per plate", "Per day", "Fixed amount"}
 WAGE_TYPES = {"Regular wages", "FE wages", "Scanning"}
 OPEN = {"Draft"}
@@ -81,7 +81,7 @@ def _snapshot_records(db, snapshot_id, app_id, start, end):
     return snap, records, scanify.active_mapping(db)
 
 
-def compute(db, p):
+def compute(db, p, *, historical=False):
     """Validate and calculate a comparison. Nothing is saved here."""
     import scanify
     ulb = clean(p.get("ulb"), 120)
@@ -94,9 +94,14 @@ def compute(db, p):
     snapshot = p.get("snapshot") or None
     snap = records = mapping = None
     fe = None
+    fe_plates = False
+    if not historical:
+        require(snapshot, "Choose a Scanify property-count snapshot.")
     if snapshot:
         require(app_id, "Select the Scanify ULB for the snapshot.")
         meta = one(db, "SELECT * FROM scanify_snapshot WHERE id=?", (snapshot,))
+        if not historical:
+            require(meta["kind"] == "property_counts", "Use Property counts for new wage sheets.")
         if meta["kind"] == "fe_work":
             require(wage_type == "FE wages" and meta["app_id"] == app_id and meta["from_date"] == start and meta["to_date"] == end, "FE snapshot must match the wage type, ULB and period.")
             require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use the Scanify FE snapshot only.")
@@ -104,6 +109,9 @@ def compute(db, p):
             summary = scanify.snapshot_detail(db, snapshot)["summary"]
             fe = {json.dumps([r["emp_code"], r["emp_type"]], ensure_ascii=False, separators=(",",":")):r for r in summary}
         else:
+            fe_plates = wage_type == "FE wages"
+            if fe_plates:
+                require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use Scanify counts only.")
             snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
         source = "Scanify snapshot"
     else:
@@ -153,6 +161,10 @@ def compute(db, p):
             require(qr is not None, f"Row {pos}: select the Scanify employee ID for {label}.")
             require(qr not in seen_ids, f"Row {pos}: Scanify ID {qr} is already used on another row. A team's counts are entered once.")
             found = records.get(qr) or []
+            if not historical or fe_plates:
+                require(len(found) == 1, "Select a unique worker from this Scanify snapshot.")
+                expected = "FE" if fe_plates else "Regular"
+                require(scanify.worker_type(found[0]["emp_name"]) == expected, f"{label} does not belong on a {expected} wage sheet.")
             if len(found) != 1:
                 issues.append(f"Scanify ID {qr} is {'missing from' if not found else 'repeated in'} the snapshot.")
                 acct = {c: None for c in CATS}
@@ -160,12 +172,19 @@ def compute(db, p):
             else:
                 record = found[0]
                 scanify_name = record["emp_name"]
+                if not historical:
+                    scanify.classify_workers(db, app_id, [record], "emp_name", "qr_emp_id")
+                    role = record["engagement"]
                 if record["issues"]:
                     issues.append("Scanify row needs review: " + "; ".join(record["issues"]))
                 mapped = scanify.map_counts(record, mapping)
                 for c in CATS:
                     acct[c] = mapped[c.upper()]["value"]
                     status[c] = mapped[c.upper()]["status"]
+            if fe_plates:
+                require(basis == "Per plate", "Use a per-plate rate for Scanify property counts.")
+                require(len(item.get("payees") or []) == 1 and norm(item["payees"][0].get("name")) == norm(scanify_name), "Use the Scanify worker name for FE wages.")
+                field = dict.fromkeys(CATS)
             if field["m"]:
                 issues.append("Assign supervisor master plates to house, street or liquid before comparing. Enter zero in the separate M column once allocated.")
             identity = scanify.identity_on(db, app_id, qr, end)
@@ -186,7 +205,11 @@ def compute(db, p):
         explanation = []
         for c in CATS:
             f, a = field[c], acct[c]
-            if f is None or a is None:
+            if fe_plates:
+                accepted[c] = a
+                if a is None:
+                    issues.append(f"{c.upper()}: review missing Scanify counts or mapping.")
+            elif f is None or a is None:
                 accepted[c] = None
                 why = "field count missing" if f is None else ("no approved mapping" if status[c] == "Unmapped" else "Accounts count missing")
                 if basis == "Per plate":
@@ -301,8 +324,6 @@ def preview(db, u, p):
 def create(db, u, p):
     finance(u)
     require(p.get("wage_type") != "Scanning", "Use Regular wages for scanning work.")
-    if p.get("wage_type") == "FE wages":
-        require(p.get("snapshot") and one(db, "SELECT kind FROM scanify_snapshot WHERE id=?", (p["snapshot"],))["kind"] == "fe_work", "Choose a Scanify FE work snapshot.")
     pcs = _docs(db, u, p)
     result = compute(db, p)
     stamp = now()
@@ -320,7 +341,8 @@ def update(db, u, cid, p):
     require(c["status"] in OPEN, "Only a draft comparison can be edited. Use Revise for a submitted or approved sheet.")
     require(str(c["version"]) == str(p.get("version")), "This comparison changed. Reopen it before saving.")
     pcs = _docs(db, u, p)
-    result = compute(db, p)
+    legacy = not c["snapshot"] or one(db, "SELECT kind FROM scanify_snapshot WHERE id=?", (c["snapshot"],))["kind"] == "fe_work"
+    result = compute(db, p, historical=legacy and str(c["snapshot"] or "") == str(p.get("snapshot") or ""))
     for (lid,) in db.execute("SELECT id FROM wage_comparison_line WHERE comparison=?", (cid,)).fetchall():
         db.execute("DELETE FROM wage_comparison_payee WHERE line=?", (lid,))
     db.execute("DELETE FROM wage_comparison_line WHERE comparison=?", (cid,))
@@ -368,7 +390,7 @@ def _verify_unchanged(db, c):
                                days=l["days"], field_rate=l["field_rate"], field_amount=l["field_amount"], rate_source=l["rate_source"],
                                remarks=l["remarks"], payees=[dict(name=y["name"], person=y["person"], beneficiary=y["beneficiary"], rate=y["rate"]) for y in l["payees"]])
                           for l in stored["lines"]])
-    fresh = compute(db, payload)
+    fresh = compute(db, payload, historical=True)
     require(fresh["total"] == c["total"] and fresh["unique_plates"] == c["unique_plates"],
             "The stored totals no longer match the source data or the approved mapping. Revise the comparison.")
     return fresh

@@ -188,6 +188,17 @@ function BillMark({l,canWrite,changed}:any){
  </span>;
 }
 
+function BillAmount({line}:any){
+ const amount = inr(line.total);
+ const bills = line.bills || [];
+ const href = (id:number) => `/api/supervisor-expenses/bills/${id}/file`;
+ if (!bills.length) return <b>{amount}</b>;
+ if (bills.length === 1) return <a href={href(bills[0].id)} target="_blank" rel="noopener" title={`Open bill: ${bills[0].name}`} aria-label={`${amount}, open bill ${bills[0].name} in a new tab`}>{amount}</a>;
+ return <details><summary title="Choose a bill" aria-label={`${amount}, choose from ${bills.length} bills`}>{amount}</summary>
+  {bills.map((bill:any)=><small key={bill.id}><a href={href(bill.id)} target="_blank" rel="noopener">{bill.name}</a></small>)}
+ </details>;
+}
+
 function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,upload,compare,reopen,user}:any){
  const [s,err,load]=useLoad<any>('supervisor-expenses/'+id);
  const [ups]=useLoad<any>('supervisor-expenses/uploads?sheet='+id);
@@ -247,7 +258,7 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
     {lineFilter!=='all'&&!visibleLines.length&&<p role="status">No lines match this filter.</p>}
     <div className="dt-wrap fs-sheet"><table className="dt" aria-label="Expense lines"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th></tr></thead>
      <tbody>{visibleLines.map(({l,real,flags})=>{const extra=[l.details?.km&&l.details.km+' km',l.details?.qty&&'qty '+l.details.qty,l.details?.separate_auto&&'separate auto'].filter(Boolean).join(' · ');
-      return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small><BillMark l={l} canWrite={canWrite&&s.pay?.status!=='Rejected'} changed={async()=>{await load();changed()}}/></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><b>{inr(l.total)}</b>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
+      return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small><BillMark l={l} canWrite={canWrite&&s.pay?.status!=='Rejected'} changed={async()=>{await load();changed()}}/></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><BillAmount line={l}/>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
       <td className="fs-check">{real.length?real.map((t:string,k:number)=><span key={k} className="fs-flag">⚠ {t}</span>):<span className="fs-ok">✓ OK</span>}{flags.includes(ADV)&&<small className="muted">Paid in cash, not QR</small>}</td></tr>})}</tbody>
      <tfoot><tr><td></td><td><b>Sheet total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td></tr></tfoot></table></div>
     <h3 className="mt">Category totals</h3>

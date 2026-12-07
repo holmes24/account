@@ -10,9 +10,9 @@ const CATS=['h','s','l','d','m'];
 const blankLine=()=>({label:'',role:'Worker',basis:'Per plate',qr_emp_id:'',actual_staff:'',field:{h:'',s:'',l:'',d:'',m:''},accounts:{h:'',s:'',l:'',d:'',m:''},days:'',rate_source:'',field_rate:'',field_amount:'',remarks:'',payees:[{name:'',rate:'',person:''}]});
 
 export function WageComparisons({s,user,seed,clearSeed}:any){
- const [kind,setKind]=useState(seed?.kind==='fe_work'?'FE wages':'Regular wages');
+ const [kind,setKind]=useState(seed?.wage_type==='FE wages'?'FE wages':'Regular wages');
  const [open,O]=useState<any>(seed?{new:true,seed}:null);
- useEffect(()=>{if(seed){setKind(seed.kind==='fe_work'?'FE wages':'Regular wages');O({new:true,seed});clearSeed&&clearSeed()}},[seed]);
+ useEffect(()=>{if(seed){setKind(seed.wage_type==='FE wages'?'FE wages':'Regular wages');O({new:true,seed});clearSeed&&clearSeed()}},[seed]);
  const [status,St]=useState('');const [list,,load]=useLoad<any[]>('wage-comparisons?status='+status,[status,open]);const [pay]=useLoad<any>('wage-payments/status',[status,open]);
  if(open?.new||open?.edit)return <Editor kind={kind} s={s} seed={open.seed} existing={open.edit} done={(id?:number)=>O(id?{id}:null)}/>;
  if(open?.id)return <Detail id={open.id} user={user} back={()=>O(null)} edit={(c:any)=>O({edit:c})} openId={(id:number)=>O({id})}/>;
@@ -31,7 +31,7 @@ function Editor({kind,s,seed,existing,done}:any){
   lines:existing.lines.map(l=>({label:l.label,role:l.role,basis:l.basis,qr_emp_id:l.qr_emp_id??'',actual_staff:l.actual_staff,book_ref:l.book_ref,field:Object.fromEntries(CATS.map(c=>[c,l['field_'+c]??''])),accounts:Object.fromEntries(CATS.map(c=>[c,existing.snapshot?'':(l['acct_'+c]??'')])),days:l.days||'',rate_source:l.rate_source,field_rate:l.field_rate||'',field_amount:l.field_amount||'',remarks:l.remarks,payees:l.payees.map(p=>({name:p.name,rate:p.rate,person:p.person||'',beneficiary:p.beneficiary||''}))}))}
   :{ulb:seed?.ulb_name||'',app_id:seed?.app_id||'',period_from:seed?.from_date||'',period_to:seed?.to_date||'',wage_type:kind,snapshot:seed?.id||'',accounts_doc:'',field_doc:'',pcs:'',note:'',lines:[blankLine()]};
  const [f,F]=useState<any>(init),[preview,P]=useState<any>(null),[err,E]=useState('');
- const [snaps]=useLoad<any[]>(f.app_id?'scanify/snapshots?kind='+(f.wage_type==='FE wages'?'fe_work':'property_counts')+'&app_id='+f.app_id:null,[f.app_id,f.wage_type]);
+ const [snaps]=useLoad<any[]>(f.app_id?'scanify/snapshots?kind='+'property_counts'+'&app_id='+f.app_id:null,[f.app_id,f.wage_type]);
  const [snap]=useLoad<any>(f.snapshot?'scanify/snapshots/'+f.snapshot:null,[f.snapshot]);
  const [ulbs]=useLoad<any[]>('scanify/ulbs?relevant=',[]);
  const people=(s.people||[]).filter(p=>!['Accounts','Signatory','Auditor'].includes(p.role));
@@ -61,18 +61,18 @@ function Editor({kind,s,seed,existing,done}:any){
  const [reviewed,R]=useState('');
  const [staffOverrides,setStaffOverrides]=useState({});
  const scope=[f.snapshot,f.field_doc,f.ulb,f.period_from,f.period_to].join('|');
- const isFE=f.wage_type==='FE wages'&&(!existing||snap?.kind==='fe_work');
+ const isFE=f.wage_type==='FE wages';
  const countsFirst=usingSnap&&!existing&&reviewed!==scope;
 
- return <div className="wb-grid"><Section title={existing?`Edit draft WC-${String(existing.id).padStart(5,'0')}`:isFE?'New FE wage sheet':'New regular wage sheet'} sub={isFE?'Choose a Scanify FE work snapshot, review reported work and enter rates.':'Download the Scanify sheet first. Attach the supervisor sheet, compare counts, then enter rates.'}
+ return <div className="wb-grid"><Section title={existing?`Edit draft WC-${String(existing.id).padStart(5,'0')}`:isFE?'New FE wage sheet':'New regular wage sheet'} sub={isFE?'Choose Property counts and enter rates for FE workers.':'Download the Scanify sheet first. Attach the supervisor sheet, compare counts, then enter rates.'}
   actions={<button className="soft" onClick={()=>done(existing?.id)}><ArrowLeft size={15}/>Back</button>}>
   <div className="fields four">
-   <L label="Scanify ULB (for snapshots)"><select value={f.app_id} onChange={e=>{const u=(ulbs||[]).find(x=>x.app_id===e.target.value);F({...f,app_id:e.target.value,ulb:u?.local_ulb||u?.name||'',snapshot:''})}}><option value="">{isFE?'Select ULB…':'None (manual Accounts counts)'}</option>{(ulbs||[]).map(u=><option key={u.app_id} value={u.app_id}>{u.relevant?'★ ':''}{u.name} · {u.app_id}</option>)}</select></L>
+   <L label="Scanify ULB (for snapshots)"><select value={f.app_id} onChange={e=>{const u=(ulbs||[]).find(x=>x.app_id===e.target.value);F({...f,app_id:e.target.value,ulb:u?.local_ulb||u?.name||'',snapshot:''})}}><option value="">Select ULB…</option>{(ulbs||[]).map(u=><option key={u.app_id} value={u.app_id}>{u.relevant?'★ ':''}{u.name} · {u.app_id}</option>)}</select></L>
    <L label="ULB name on the sheet"><input value={f.ulb} onChange={e=>F({...f,ulb:e.target.value})}/></L>
    <L label="Work period from"><input type="date" value={f.period_from} onChange={e=>F({...f,period_from:e.target.value})}/></L>
    <L label="Work period to"><input type="date" value={f.period_to} onChange={e=>F({...f,period_to:e.target.value})}/></L>
    <L label="Accounts source: Scanify snapshot"><select value={f.snapshot} onChange={e=>{const item=snaps?.find(x=>String(x.id)===e.target.value);R('');P(null);F({...f,snapshot:e.target.value,period_from:item?.from_date||f.period_from,period_to:item?.to_date||f.period_to})}} disabled={!f.app_id}><option value="">{f.app_id?'Select snapshot…':'Choose a Scanify ULB first'}</option>{(snaps||[]).map(x=><option key={x.id} value={x.id}>#{x.id} · {ddmmyyyy(x.from_date)}–{ddmmyyyy(x.to_date)} · {x.source} · {x.status}</option>)}</select></L>
-   {!isFE&&<><L label="Accounts workbook (if no snapshot)"><select value={f.accounts_doc} onChange={e=>F({...f,accounts_doc:e.target.value})}><option value="">None</option>{docs.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></L>
+   {!isFE&&<>{existing&&!existing.snapshot&&<L label="Accounts workbook (if no snapshot)"><select value={f.accounts_doc} onChange={e=>F({...f,accounts_doc:e.target.value})}><option value="">None</option>{docs.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></L>}
    <div><L label="Field supervisor sheet"><select value={f.field_doc} disabled={uploading} onChange={e=>{F({...f,field_doc:e.target.value});P(null);R('')}}><option value="">Not attached</option>{docs.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></L>
     <input hidden ref={filePicker} type="file" accept=".xlsx,.xls,.csv,.png,.jpg,.jpeg,.webp,.pdf,.docx,.txt" onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)attachSupervisor(file)}}/>
     <button type="button" className="soft small" disabled={uploading} onClick={()=>filePicker.current?.click()}>{uploading?'Uploading…':'Upload supervisor sheet'}</button><ErrorText e={uploadError}/></div></>}
@@ -80,13 +80,13 @@ function Editor({kind,s,seed,existing,done}:any){
   </div>
   {usingSnap&&!isFE&&snap&&<Note>Snapshot #{snap.id}: {snap.records?.length} employees · Master plates are included in house, street and liquid totals.</Note>}
  </Section>
- {isFE?<FeRateSheet key={String(f.snapshot)} snap={String(snap?.id)===String(f.snapshot)?snap:null} existing={existing} done={done} header={body()}/>:countsFirst?(String(snap?.id)===String(f.snapshot)?<SnapshotCounts key={scope} snap={snap} doc={f.field_doc} ulb={f.ulb} overrides={staffOverrides[f.snapshot]||{}} updateStaff={(id,name)=>setStaffOverrides(prev=>({...prev,[f.snapshot]:{...prev[f.snapshot],[id]:name}}))} ready={rows=>{F({...f,lines:rows.length?rows.map(row=>({...blankLine(),...row})):[blankLine()]});P(null);R(scope)}}/>:<p>Loading Scanify sheet…</p>):<Section title="Workers and wage rates" sub="Confirm the names on the approval sheet and enter the accountant’s rate for each worker. For plate work, wages use the accepted plate count and round to the nearest rupee per worker." actions={<button className="soft" onClick={()=>F({...f,lines:[...f.lines,blankLine()]})}><Plus size={14}/>Add row</button>}>
+ {isFE?<FeRateSheet key={String(f.snapshot)} snap={String(snap?.id)===String(f.snapshot)?snap:null} existing={existing} done={done} header={body()}/>:!existing&&!usingSnap?<Note>Select a Scanify snapshot to continue.</Note>:countsFirst?(String(snap?.id)===String(f.snapshot)?<SnapshotCounts key={scope} snap={snap} doc={f.field_doc} ulb={f.ulb} overrides={staffOverrides[f.snapshot]||{}} updateStaff={(id,name)=>setStaffOverrides(prev=>({...prev,[f.snapshot]:{...prev[f.snapshot],[id]:name}}))} ready={rows=>{F({...f,lines:rows.length?rows.map(row=>({...blankLine(),...row})):[blankLine()]});P(null);R(scope)}}/>:<p>Loading Scanify sheet…</p>):<Section title="Workers and wage rates" sub="Confirm the names on the approval sheet and enter the accountant’s rate for each worker. For plate work, wages use the accepted plate count and round to the nearest rupee per worker." actions={<button className="soft" onClick={()=>F({...f,lines:[...f.lines,blankLine()]})}><Plus size={14}/>Add row</button>}>
   {f.lines.map((l,i)=><div className="wcline" key={i}>
    <div className="fields six">
     <L label="Worker / team (as on field sheet)"><input value={l.label} onChange={e=>set(i,{label:e.target.value})}/></L>
-    <L label="Type"><select value={l.role} onChange={e=>set(i,{role:e.target.value})}>{['Worker','Team','Contractor','Photographer','Local supervisor','FE','Scanning','Other'].map(x=><option key={x}>{x}</option>)}</select></L>
+    <L label="Type"><select disabled={usingSnap} value={l.role} onChange={e=>set(i,{role:e.target.value})}>{['Worker','Team','Contractor','Other than contractor','Photographer','Local supervisor','FE','Scanning','Other'].map(x=><option key={x}>{x}</option>)}</select></L>
     <L label="Pay basis"><select value={l.basis} onChange={e=>set(i,{basis:e.target.value})}>{['Per plate','Per day','Fixed amount'].map(x=><option key={x}>{x}</option>)}</select></L>
-    <L label="Scanify ID">{usingSnap&&snap?<select value={l.qr_emp_id} onChange={e=>{const r=snap.records.find(x=>String(x.qr_emp_id)===e.target.value);set(i,{qr_emp_id:e.target.value,label:l.label||r?.emp_name||'',actual_staff:r?.emp_name||''})}}><option value="">Select…</option>{snap.records.map(r=><option key={r.id} value={r.qr_emp_id}>{r.emp_name} · {r.qr_emp_id}</option>)}</select>:<input value={l.qr_emp_id} onChange={e=>set(i,{qr_emp_id:e.target.value.replace(/\D/g,'')})}/>}</L>
+    <L label="Scanify ID">{usingSnap&&snap?<select value={l.qr_emp_id} onChange={e=>{const r=snap.records.find(x=>String(x.qr_emp_id)===e.target.value);set(i,{qr_emp_id:e.target.value,label:l.label||r?.emp_name||'',actual_staff:r?.emp_name||'',role:r?.engagement||'Contractor'})}}><option value="">Select…</option>{snap.records.filter(r=>r.worker_type==='Regular').map(r=><option key={r.id} value={r.qr_emp_id}>{r.emp_name} · {r.qr_emp_id}</option>)}</select>:<input value={l.qr_emp_id} onChange={e=>set(i,{qr_emp_id:e.target.value.replace(/\D/g,'')})}/>}</L>
     <L label="Actual working staff"><input value={l.actual_staff} onChange={e=>set(i,{actual_staff:e.target.value})} placeholder="If different from Scanify name"/></L>
     {l.basis==='Per day'&&<L label="Approved days"><input value={l.days} onChange={e=>set(i,{days:e.target.value})} inputMode="decimal"/></L>}
    </div>
@@ -113,8 +113,20 @@ function Editor({kind,s,seed,existing,done}:any){
 
 function FeRateSheet({snap,existing,done,header}:any){
  const [rates,update]=useState<any>({});
- if(!snap)return <Note>Select a Scanify FE work snapshot to prepare wages.</Note>;
- const records=snap.summary||[];
+ if(!snap)return <Note>Select a Scanify property-count snapshot to prepare FE wages.</Note>;
+ if(snap.kind==='property_counts'){
+  const workers=snap.records.filter(r=>r.worker_type==='FE');
+  const rate=r=>rates[r.qr_emp_id]??existing?.lines.find(l=>l.qr_emp_id===r.qr_emp_id)?.payees[0]?.rate??'';
+  return <Section title="FE wages from Scanify"><DataTable rows={workers} empty="No worker names end in FE in this snapshot." cols={[
+   {key:'emp_name',label:'Worker'},{key:'engagement',label:'Hiring type'},
+   ...CATS.map(c=>({key:c,label:c.toUpperCase(),render:r=>r.categories[c.toUpperCase()]?.value??'Missing'})),
+   {key:'rate',label:'Rate per plate (₹)',render:r=><input aria-label={'Rate for '+r.emp_name} inputMode="decimal" value={rate(r)} onChange={e=>update({...rates,[r.qr_emp_id]:e.target.value})}/>}
+  ]}/><Busy label="Save FE wage sheet" disabled={!workers.some(r=>rate(r)!=='')} run={async()=>{
+   const lines=workers.filter(r=>rate(r)!=='').map(r=>({label:r.emp_name+' · '+r.qr_emp_id,qr_emp_id:r.qr_emp_id,role:r.engagement,basis:'Per plate',payees:[{name:r.emp_name,rate:rate(r)}]}));
+   const result=await api('wage-comparisons'+(existing?'/'+existing.id:''),{...header,lines,field_doc:null,accounts_doc:null,version:existing?.version});done(existing?.id||result.id);
+  }}/></Section>;
+ }
+ const records=(snap.summary||[]).filter(r=>r.worker_type==='FE'||existing?.lines.some(l=>l.book_ref===JSON.stringify([r.emp_code,r.emp_type])));
  const key=r=>JSON.stringify([r.emp_code,r.emp_type]);
  const value=r=>{
   const prior=existing?.lines.find(l=>l.book_ref===key(r));
@@ -122,7 +134,7 @@ function FeRateSheet({snap,existing,done,header}:any){
  };
  const change=(r,patch)=>update({...rates,[key(r)]:{...value(r),...patch}});
  return <Section title="FE wages from Scanify" actions={<a className="soft" href={'/api/scanify/snapshots/'+snap.id+'/xlsx'}>Download FE work sheet</a>}>
- <DataTable rows={records} cols={[{key:'emp_code',label:'Employee code'},{key:'emp_name',label:'Worker'},{key:'emp_type',label:'Scanify type'},{key:'days',label:'Dates with records'},{key:'total',label:'Scanify Total'},{key:'issues',label:'Flagged rows'},
+ <DataTable rows={records} cols={[{key:'emp_code',label:'Employee code'},{key:'emp_name',label:'Worker'},{key:'engagement',label:'Hiring type'},{key:'days',label:'Dates with records'},{key:'total',label:'Scanify Total'},{key:'issues',label:'Flagged rows'},
  {key:'basis',label:'Pay basis',render:r=><select aria-label="FE pay basis" value={value(r).basis} onChange={e=>change(r,{basis:e.target.value})}><option value="">Choose basis</option><option>Per day</option><option>Per FE unit</option></select>},
  {key:'rate',label:'Rate (₹)',render:r=><input aria-label="FE rate" inputMode="decimal" value={value(r).rate} onChange={e=>change(r,{rate:e.target.value})}/>} ]}/>
  <Busy label="Save FE wage sheet" disabled={!records.length} run={async()=>{
@@ -136,7 +148,7 @@ function FeRateSheet({snap,existing,done,header}:any){
 }
 
 export function ComparisonTable({c,live=false}:any){
- if(c.wage_type==='FE wages'&&c.lines.every(l=>l.role==='FE'&&['Per FE unit','Per day'].includes(l.basis)))return <Section title="FE wage calculation"><DataTable rows={c.lines} cols={[{key:'scanify_name',label:'Scanify employee'},{key:'basis',label:'Pay basis'},{key:'days',label:'Payable quantity'},{key:'rate',label:'Rate',render:l=>inr(l.payees[0]?.rate)},{key:'proposed',label:'Wages',money:true}]}/></Section>;
+ if(c.wage_type==='FE wages'&&c.lines.every(l=>['Per FE unit','Per day','Per plate'].includes(l.basis)))return <Section title="FE wage calculation"><DataTable rows={c.lines} cols={[{key:'scanify_name',label:'Scanify employee'},{key:'basis',label:'Pay basis'},{key:'days',label:'Payable quantity',render:l=>l.basis==='Per plate'?l.accepted_total:l.days},{key:'rate',label:'Rate',render:l=>inr(l.payees[0]?.rate)},{key:'proposed',label:'Wages',money:true}]}/></Section>;
  const lines=c.lines.map(l=>live?{...l,...Object.fromEntries(CATS.flatMap(x=>[['field_'+x,l.field[x]],['acct_'+x,l.accounts[x]],['accepted_'+x,l.accepted[x]]])),mismatch:CATS.filter(x=>l.field[x]!=null&&l.accounts[x]!=null&&l.field[x]!==l.accounts[x])}:l);
  return <Section title="Accepted plate counts and wages" sub={`${c.ulb} · ${ddmmyyyy(c.period_from)} to ${ddmmyyyy(c.period_to)} · ${c.accounts_source}${c.snapshot?' #'+c.snapshot:''}`}>
   <div className="summary4"><div><small>Unique accepted plates</small><b>{c.unique_plates}</b></div><div><small>Workers on sheet</small><b>{c.workers}</b></div><div><small>Proposed wages</small><b>{inr(c.total)}</b></div><div><small>Blocking issues</small><b className={c.blocking?'warn':''}>{c.blocking}</b></div></div>
