@@ -56,6 +56,7 @@ test('accounts workspace, wage navigation and claim analytics', async ({ page, r
   await choices.getByRole('button', {name:/Fixture PC/}).click();
   await expect(dialog.getByLabel('ULB', {exact:true})).toHaveValue('');
   await expect(dialog.getByLabel('Project Coordinator (PC)')).toHaveValue('Fixture PC');
+  await dialog.getByLabel('Add category').selectOption('Xerox');
   const amount = dialog.getByLabel('Xerox amount, line 1');
   await amount.fill('1e2');
   await expect(amount).toHaveAttribute('aria-invalid','true');

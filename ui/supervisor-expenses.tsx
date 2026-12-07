@@ -22,16 +22,18 @@ const shortMode=(m:string)=>!m?'':/company/i.test(m)?'Paid by company QR':/^own/
 
 /** The grid laid out like the paper form: one column per category, a row per dated item. */
 function LinesGrid({lines,set,categories,modes,period,suggest}:any){
- const [all,A]=useState(false);
+ const [all,A]=useState(false),[added,Add]=useState<string[]>([]);
  const used=categories.filter((c:string)=>lines.some((l:any)=>l.amounts?.[c]));
- const shown=all?categories:Array.from(new Set(['Xerox','Travelling','Water bottle','Auto','Hotel / Lodge','Fooding','Other',...used])).filter((c:any)=>categories.includes(c));
+ // Only the categories the bills use (as on the Excel sheet); another one is added with “Add category”.
+ const shown=all?categories:Array.from(new Set([...used,...added])).filter((c:any)=>categories.includes(c));
  const sug=(l:any,c:string)=>l.id&&suggest?.[l.id]?.[c];
  const setCut=(i:number,l:any,c:string,v:string)=>{const cuts={...(l.details?.cuts||{}),[c]:v};if(!v)delete cuts[c];upd(i,{details:{...l.details,cuts}})};
  const order=categories.filter((c:string)=>shown.includes(c));
  const upd=(i:number,patch:any)=>set(lines.map((l:any,j:number)=>j===i?{...l,...patch}:l));
  const totals=Object.fromEntries(order.map((c:string)=>[c,sum(lines.map((l:any)=>DEC.test(l.amounts?.[c]||'')?l.amounts[c]:'0'))]));
  return <div>
-  <div className="row gap" style={{justifyContent:'space-between',margin:'6px 0'}}><b>Line items</b><label className="small"><input type="checkbox" checked={all} onChange={e=>A(e.target.checked)}/> Show all {categories.length} categories</label></div>
+  <div className="row gap" style={{justifyContent:'space-between',margin:'6px 0'}}><b>Line items</b><span className="row gap">{!all&&<select aria-label="Add category" value="" onChange={e=>e.target.value&&Add([...added,e.target.value])}><option value="">+ Add category…</option>{categories.filter((c:string)=>!shown.includes(c)).map((c:string)=><option key={c}>{c}</option>)}</select>}<label className="small"><input type="checkbox" checked={all} onChange={e=>A(e.target.checked)}/> Show all {categories.length} categories</label></span></div>
+  {!order.length&&<Note>Choose the bill's category with “+ Add category” to enter its amount.</Note>}
   <div className="dt-wrap"><table className="dt fs-grid"><thead><tr><th>Date</th><th>Description</th>{order.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th className="num">Deduction</th><th>Who paid</th><th>Notes</th><th></th></tr></thead>
   <tbody>{lines.map((l:any,i:number)=><tr key={l.id||l.key}>
    <td data-label="Date"><input aria-label={'Date, line '+(i+1)} type="date" value={l.date} min={period?.[0]} max={period?.[1]} onChange={e=>upd(i,{date:e.target.value})}/></td>
