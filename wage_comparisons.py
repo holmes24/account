@@ -95,26 +95,22 @@ def compute(db, p, *, historical=False):
     snap = records = mapping = None
     fe = None
     fe_plates = False
-    if not historical:
-        require(snapshot, "Choose a Scanify property-count snapshot.")
     if snapshot:
         require(app_id, "Select the Scanify ULB for the snapshot.")
         meta = one(db, "SELECT * FROM scanify_snapshot WHERE id=?", (snapshot,))
-        if not historical:
-            require(meta["kind"] == "property_counts", "Use Property counts for new wage sheets.")
         if meta["kind"] == "fe_work":
             require(wage_type == "FE wages" and meta["app_id"] == app_id and meta["from_date"] == start and meta["to_date"] == end, "FE snapshot must match the wage type, ULB and period.")
-            require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use the Scanify FE snapshot only.")
             snap = meta
             summary = scanify.snapshot_detail(db, snapshot)["summary"]
             fe = {json.dumps([r["emp_code"], r["emp_type"]], ensure_ascii=False, separators=(",",":")):r for r in summary}
         else:
+            snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
             fe_plates = wage_type == "FE wages"
             if fe_plates:
                 require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use Scanify counts only.")
-            snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
         source = "Scanify snapshot"
     else:
+        require(wage_type != "FE wages" or historical, "Choose a Scanify Property counts snapshot for FE wages.")
         require(p.get("accounts_doc"), "Select a Scanify snapshot, or attach the Accounts workbook used for manual Accounts counts.")
         source = "Accounts workbook"
     items = p.get("lines")
@@ -144,7 +140,7 @@ def compute(db, p, *, historical=False):
         acct, status = {}, {}
         scanify_name = ""
         identity = []
-        if fe is not None:
+        if fe is not None and fe:
             code = item.get("book_ref")
             require(code in fe and code not in seen_ids, "Choose each matched FE employee once.")
             seen_ids.add(code)
@@ -155,6 +151,17 @@ def compute(db, p, *, historical=False):
             scanify_name = evidence["emp_name"]
             fe_payees = item.get("payees") or []
             require(len(fe_payees) == 1 and norm(fe_payees[0].get("name")) == norm(scanify_name), "The FE wage row must use the employee from Scanify.")
+            acct = dict.fromkeys(CATS)
+            status = dict.fromkeys(CATS,"FE work")
+        elif fe is not None:
+            code = item.get("book_ref")
+            evidence = next((record for record in scanify.snapshot_detail(db, snapshot)["summary"]
+                             if json.dumps([record["emp_code"], record["emp_type"]], ensure_ascii=False, separators=(",",":")) == code), None)
+            require(evidence is not None, "Choose an employee from the historical FE snapshot.")
+            scanify_name = evidence["emp_name"]
+            require(basis in {"Per day","Per FE unit"}, "Select the FE pay basis.")
+            if evidence["issues"]:
+                issues.append("Review flagged FE records in Scanify before submission.")
             acct = dict.fromkeys(CATS)
             status = dict.fromkeys(CATS,"FE work")
         elif snap:
@@ -226,6 +233,9 @@ def compute(db, p, *, historical=False):
         require(len(names) == len(payees_in) and all(names) and len(set(names)) == len(names), f"Row {pos}: enter each payee name once.")
         days = None
         if fe is not None:
+            if not evidence:
+                evidence = next(record for record in scanify.snapshot_detail(db, snapshot)["summary"]
+                                if json.dumps([record["emp_code"], record["emp_type"]], ensure_ascii=False, separators=(",",":")) == item.get("book_ref"))
             days = Decimal(str(evidence["days"] if basis == "Per day" else evidence["total"]))
             explanation = [f"{evidence['emp_code']}: {evidence['days']} Scanify work dates; reported Total {evidence['total']}."]
         elif basis == "Per day":
