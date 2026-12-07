@@ -404,10 +404,11 @@ export function SupervisorExpenses({user}:any){
 // ---------------- Bill photos sent by supervisors (WhatsApp photos, app screenshots) ----------------
 // The accountant uploads them; FieldLedger suggests date / category / amount where the print is readable.
 // Nothing reaches a sheet until the accountant checks a photo and presses "Add to sheet".
-function BillUpload({opts,close,saved}:any){
- const [who,Who]=useState<any>({name:'',phone:'',ulb:'',pc_name:''});
+function BillUpload({opts,close,saved,current}:any){
+ const pre=(opts.supervisors||[]).find((x:any)=>x.id===current);
+ const [who,Who]=useState<any>({name:pre?.name||'',phone:'',ulb:pre?.ulb||'',pc_name:pre?.pc_name||''});
  const [files,F]=useState<File[]>([]),[err,E]=useState(''),[done,D]=useState(0),[busy,B]=useState(false);
- const go=async()=>{E('');if(!who.name.trim()||!files.length){E("Type the field supervisor's name and choose the photos.");return}
+ const go=async()=>{E('');if(!who.name.trim()){E("Type the field supervisor's name (or pick a supervisor in the list beside “Upload bill photos” first).");return}if(!files.length){E('Choose the bill photos.');return}
   B(true);let sup='';try{sup=String((await resolveWho(who)).supervisor)}catch(x:any){E(x.message);B(false);return}
   let n=0,dup=0;for(const f of files){const fd=new FormData();fd.append('supervisor',sup);fd.append('file',f);
    try{const r=await api('supervisor-expenses/bills',fd);if(r.duplicate)dup++}catch(x:any){E(`${f.name}: ${x.message}`)}n++;D(n)}
@@ -481,6 +482,6 @@ export function BillPhotos({opts,canWrite,changed,open}:any){
    <DataTable search={false} rows={done} cols={[{key:'sup_name',label:'Supervisor'},{key:'name',label:'Photo',render:(r:any)=><a href={`/api/supervisor-expenses/bills/${r.id}/file`} target="_blank" rel="noopener">{r.name}</a>},
     {key:'status',label:'What happened',render:(r:any)=>r.status==='Added'?<span>Added to sheet {ddmmyyyy(r.period_start)} – {ddmmyyyy(r.period_end)}</span>:<span>Not added: {r.note}{canWrite&&<button className="textbtn small" onClick={async()=>{await api(`supervisor-expenses/bills/${r.id}/reopen`,{});refresh()}}>Check again</button>}</span>},
     {key:'done_at',label:'When',render:(r:any)=>stamp(r.done_at)}]}/></details>}
-  {up&&<BillUpload opts={opts} close={()=>Up(false)} saved={(s:number,dup:number)=>{Up(false);Sup(s);N(dup?`${dup} photo${dup===1?' was':'s were'} already uploaded before and skipped.`:'');refresh()}}/>}
+  {up&&<BillUpload opts={opts} current={sup} close={()=>Up(false)} saved={(s:number,dup:number)=>{Up(false);Sup(s);N(dup?`${dup} photo${dup===1?' was':'s were'} already uploaded before and skipped.`:'');refresh()}}/>}
  </Section>;
 }

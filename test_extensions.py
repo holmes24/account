@@ -1409,6 +1409,13 @@ class SupervisorExpenses(Base):
         import supervisor_bills as sb
         self.assertEqual(sb.guess("TICKET TYPE: SJT\nDATE : 29-10-2026\nFARE : INR 30"), dict(date="2026-10-29", category="Travelling", amount="30"))
         self.assertEqual(sb.guess("Trip details\nTrip Fare = 1068.07")["amount"], "1068.07")
+        # Printed receipts laid out as tables: the total line wins, "Amount (₹)" read as "(2)" is ignored, words are a fallback.
+        self.assertEqual(sb.guess("Date : 07-12-2026\n| S. No. | Description | Amount (2) |\n| 1 | Xerox Charges 20.00\nTotal Amount | 20.00 |"),
+                         dict(date="2026-12-07", category="Xerox", amount="20.00"))
+        self.assertEqual(sb.guess("Total Amount\nAmount in Words : Twenty Rupees Only.")["amount"], "20")
+        self.assertEqual(sb.guess("Amount in words: One Hundred Thirty Five Rupees Only")["amount"], "135")
+        self.assertEqual(sb.guess("Sub total 100\nGST 18\nGrand Total : 1,180.00")["amount"], "1180.00")
+        self.assertEqual(sb.guess("Total Amount\n₹ 450")["amount"], "450")
         self.assertTrue(sb.guess("EXPENSES Name & Contact: X  Expenses Period: 26-10-26 to 31-10-26")["whole_sheet"])
         sup = self.ok(self.acct.post("/api/supervisor-expenses/resolve", json=dict(fs_name="Photo Supervisor", pc_name="Photo PC", ulb="Panvel")))["supervisor"]
         from PIL import Image

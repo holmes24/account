@@ -66,15 +66,71 @@ def guess(text, uploaded_on=""):
         hit = re.search(r"\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", low)
         if hit:
             date = f"{year_now:04d}-{_MONTHS[hit[2]]:02d}-{int(hit[1]):02d}"
-    amount = ""
-    patterns = [r"(?:total|trip fare|fare|amount|rs\.?|inr|₹)\s*[:=\-]?\s*(\d{1,6}(?:\.\d{1,2})?)",
-                r"(\d{1,6}\.\d{2})\s*-\s*[a-z]"]
-    for pat in patterns:
-        found = [x for x in re.findall(pat, low) if 0 < float(x) <= 200000]
+    return dict(date=date, category=category, amount=_amount(low))
+
+
+_NUM = r"(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d{1,6}(?:\.\d{1,2})?)"
+# Labels in the order they are trusted: a printed total beats a fare, which beats any "amount" or "rs".
+_TOTALS = [r"grand\s*total",
+           r"net\s*(?:amount|payable|total)|total\s*(?:amount|payable|paid|fare|rs|inr)|amount\s*paid|bill\s*amount",
+           r"\btotal\b|trip\s*fare|\bfare\b"]
+_WORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                                     "fifteen sixteen seventeen eighteen nineteen".split())}
+_WORDS.update({w: 10 * i for i, w in enumerate("_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()) if i >= 2})
+
+
+def _money(x):
+    try:
+        v = float(x.replace(",", ""))
+    except ValueError:
+        return ""
+    return x.replace(",", "") if 0 < v <= 200000 else ""
+
+
+def _in_words(low):
+    """'Amount in words: Two hundred fifty rupees only' -> '250'."""
+    hit = re.search(r"(?:in words)\s*[:\-]?\s*(?:rs\.?|rupees|inr)?\s*([a-z \-]+?)\s*(?:rupees|only|\.|$)", low, re.M)
+    if not hit:
+        return ""
+    total = part = 0
+    seen = False
+    for w in re.split(r"[\s\-]+", hit[1].strip()):
+        if w in _WORDS:
+            part += _WORDS[w]; seen = True
+        elif w == "hundred":
+            part = max(part, 1) * 100; seen = True
+        elif w == "thousand":
+            total += max(part, 1) * 1000; part = 0; seen = True
+        elif w == "lakh":
+            total += max(part, 1) * 100000; part = 0; seen = True
+        elif w not in ("and", ""):
+            return ""
+    return _money(str(total + part)) if seen else ""
+
+
+def _amount(low):
+    """The bill total from OCR text. A label's own line is read first (the last figure on it, where totals are
+    printed); a label alone on its line takes a lone figure on the next line. Then the amount in words."""
+    lines = [x for x in low.splitlines() if x.strip()]
+    for label in _TOTALS:
+        for i, line in enumerate(lines):
+            hit = re.search(label, line)
+            if not hit:
+                continue
+            after = re.sub(r"\(\s*\d\s*\)", " ", line[hit.end():])  # "Amount (₹)" is often read as "Amount (2)"
+            found = [m for m in (_money(x) for x in re.findall(_NUM, after)) if m]
+            if not found and i + 1 < len(lines) and re.fullmatch(r"[\s|:₹=\-]*(?:rs\.?|inr)?[\s₹]*" + _NUM + r"[\s|/\-=]*", lines[i + 1]):
+                found = [m for m in (_money(x) for x in re.findall(_NUM, lines[i + 1])) if m]
+            if found:
+                return found[-1]
+    words = _in_words(low)
+    if words:
+        return words
+    for pat in (r"(?:amount|rs\.?|inr|₹)\s*[:=\-]?\s*(\d{1,6}(?:\.\d{1,2})?)", r"(\d{1,6}\.\d{2})\s*-\s*[a-z]"):
+        found = [m for m in (_money(x) for x in re.findall(pat, low)) if m]
         if found:
-            amount = found[0]
-            break
-    return dict(date=date, category=category, amount=amount)
+            return found[0]
+    return ""
 
 
 def _ocr(raw, ext):
@@ -86,7 +142,21 @@ def _ocr(raw, ext):
             with pdfium.PdfDocument(raw) as pdf:
                 return intake.ocr(pdf[0].render(scale=1.6).to_pil())
         with Image.open(io.BytesIO(raw)) as im:
-            return intake.ocr(im)
+            im.load()
+            text = intake.ocr(im)
+            if re.search(r"total", text, re.I) and _amount(text.lower()):
+                return text
+            # Bills printed as tables with coloured bands: a second, black-and-white pass that keeps table rows
+            # together usually reads the total line the first pass skipped. Both texts are kept for the suggestion.
+            try:
+                from PIL import ImageOps
+                gray = ImageOps.exif_transpose(im).convert("L")
+                if max(gray.size) < 1400:
+                    gray = gray.resize((gray.width * 2, gray.height * 2))
+                bw = gray.point(lambda v: 255 if v > 170 else 0)
+                return text + "\n" + intake.tesseract_text(bw, psm=4)
+            except Exception:
+                return text
     except Exception:
         return ""
 

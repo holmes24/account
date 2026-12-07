@@ -179,7 +179,7 @@ def parse_sheets(raw,ext):
                 candidates.append(dict(kind="Expenses",description=val("description"),category=val("category"),date=val("date"),amount=val("amount"),locator=loc))
     return "\n".join(preview)[:180000],candidates[:4000],"Spreadsheet cells"
 
-def tesseract_text(im):
+def tesseract_text(im, psm=6):
     binary=os.environ.get("TESSERACT_CMD") or shutil.which("tesseract") or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     require(Path(binary).is_file(),"OCR engine unavailable. Install Tesseract or set TESSERACT_CMD.")
     with tempfile.TemporaryDirectory() as d:
@@ -187,7 +187,7 @@ def tesseract_text(im):
         im.thumbnail((4500,4500))
         path=Path(d)/"scan.png"
         im.save(path)
-        proc=subprocess.run([binary,str(path),"stdout","-l",os.environ.get("OCR_LANG","eng"),"--psm","6"],capture_output=True,timeout=90)
+        proc=subprocess.run([binary,str(path),"stdout","-l",os.environ.get("OCR_LANG","eng"),"--psm",str(psm)],capture_output=True,timeout=90)
         require(proc.returncode==0,"OCR could not read this image.")
         return proc.stdout.decode("utf8","replace")
 
