@@ -28,6 +28,9 @@ TRAVEL = {"Travelling", "Auto", "Petrol"}
 # One amount above this on a single line is flagged as a possible typing slip (for example 1,00,000 for 10,000).
 LARGE_AMOUNT = Decimal(10000)
 
+
+# The columns every sheet shows, used or not, in the app, the Excel sheet and the print (the paper form's main heads).
+STANDARD_CATEGORIES = ["Xerox", "Travelling", "Water bottle", "Auto", "Hotel / Lodge", "Fooding", "Other"]
 
 def _inr(n):
     """Indian digit grouping: 100000 -> 1,00,000."""
@@ -887,7 +890,7 @@ def xlsx(db, u, sheet_id):
     from openpyxl.utils import get_column_letter
     s = detail(db, u, sheet_id)
     st = s["settlement"]
-    cats = [c for c in CATEGORIES if Decimal(s["category_totals"][c]) > 0] or CATEGORIES[:1]
+    cats = [c for c in CATEGORIES if c in STANDARD_CATEGORIES or Decimal(s["category_totals"][c]) > 0]
     wb = Workbook(); ws = wb.active; ws.title = "Expenses"
     ws.append(["FIELD SUPERVISOR EXPENSE SHEET"]); ws["A1"].font = Font(bold=True, size=13)
     last = st.get("last_paid")
@@ -1364,7 +1367,7 @@ def print_html(db, u, sheet_id):
     st = s["settlement"]
     e = lambda v: escape(str(v if v is not None else ""))
     rs = lambda v: "₹" + _inr(Decimal(v))
-    cats = [c for c in CATEGORIES if Decimal(s["category_totals"][c]) > 0] or CATEGORIES[:1]
+    cats = [c for c in CATEGORIES if c in STANDARD_CATEGORIES or Decimal(s["category_totals"][c]) > 0]
     last = st.get("last_paid")
     last_txt = (f"Dt. {_ddmm(last['date'])}, {rs(last['amount'])}"
                 + (f" ({_ddmm(last['period_start'])} to {_ddmm(last['period_end'])})" if last.get("period_start") else "")) if last else "Not known"

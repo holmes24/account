@@ -17,23 +17,24 @@ const invalidAmounts=(lines:any[])=>lines.some(l=>Object.values(l.amounts||{}).s
 const KM_CATS=['Petrol','Auto'],QTY_CATS=['Room accessories','Water bottle'];
 const cutTotal=(l:any)=>sum(Object.values(l.details?.cuts||{}).filter((v:any)=>DEC.test(v)) as any[]);
 const BIG=10000;
+/** Columns every sheet shows, used or not: the same set as the Excel sheet and print. */
+const STD_CATS=['Xerox','Travelling','Water bottle','Auto','Hotel / Lodge','Fooding','Other'];
 const bigAmounts=(lines:any[])=>lines.flatMap((l:any)=>Object.entries(l.amounts||{}).filter(([_c,v]:any)=>DEC.test(v)&&Number(v)>BIG).map(([c,v]:any)=>`₹${Number(v).toLocaleString('en-IN')} under ${c}${l.date?' on '+ddmmyyyy(l.date):''}`));
 const shortMode=(m:string)=>!m?'':/company/i.test(m)?'Paid by company QR':/^own/i.test(m)?'Paid by supervisor (QR/UPI)':m;
 
 /** The grid laid out like the paper form: one column per category, a row per dated item. */
 function LinesGrid({lines,set,categories,modes,period,suggest}:any){
- const [all,A]=useState(false),[added,Add]=useState<string[]>([]);
+ const [all,A]=useState(false);
  const used=categories.filter((c:string)=>lines.some((l:any)=>l.amounts?.[c]));
- // Only the categories the bills use (as on the Excel sheet); another one is added with “Add category”.
- const shown=all?categories:Array.from(new Set([...used,...added])).filter((c:any)=>categories.includes(c));
+ // The standard columns, used or not (same as the Excel sheet), plus any other category a bill uses.
+ const shown=all?categories:Array.from(new Set([...STD_CATS,...used])).filter((c:any)=>categories.includes(c));
  const sug=(l:any,c:string)=>l.id&&suggest?.[l.id]?.[c];
  const setCut=(i:number,l:any,c:string,v:string)=>{const cuts={...(l.details?.cuts||{}),[c]:v};if(!v)delete cuts[c];upd(i,{details:{...l.details,cuts}})};
  const order=categories.filter((c:string)=>shown.includes(c));
  const upd=(i:number,patch:any)=>set(lines.map((l:any,j:number)=>j===i?{...l,...patch}:l));
  const totals=Object.fromEntries(order.map((c:string)=>[c,sum(lines.map((l:any)=>DEC.test(l.amounts?.[c]||'')?l.amounts[c]:'0'))]));
  return <div>
-  <div className="row gap" style={{justifyContent:'space-between',margin:'6px 0'}}><b>Line items</b><span className="row gap">{!all&&<select aria-label="Add category" value="" onChange={e=>e.target.value&&Add([...added,e.target.value])}><option value="">+ Add category…</option>{categories.filter((c:string)=>!shown.includes(c)).map((c:string)=><option key={c}>{c}</option>)}</select>}<label className="small"><input type="checkbox" checked={all} onChange={e=>A(e.target.checked)}/> Show all {categories.length} categories</label></span></div>
-  {!order.length&&<Note>Choose the bill's category with “+ Add category” to enter its amount.</Note>}
+  <div className="row gap" style={{justifyContent:'space-between',margin:'6px 0'}}><b>Line items</b><span className="row gap"><label className="small"><input type="checkbox" checked={all} onChange={e=>A(e.target.checked)}/> Show all {categories.length} categories</label></span></div>
   <div className="dt-wrap"><table className="dt fs-grid"><thead><tr><th>Date</th><th>Description</th>{order.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th className="num">Deduction</th><th>Who paid</th><th>Notes</th><th></th></tr></thead>
   <tbody>{lines.map((l:any,i:number)=><tr key={l.id||l.key}>
    <td data-label="Date"><input aria-label={'Date, line '+(i+1)} type="date" value={l.date} min={period?.[0]} max={period?.[1]} onChange={e=>upd(i,{date:e.target.value})}/></td>
@@ -194,7 +195,7 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
  const [lineFilter,setLineFilter]=useState(initialLines);
  const [e2,E2]=useState('');
  if(!s)return <Modal title="Supervisor expense sheet" onClose={close} wide><div className="pad">{err?<ErrorText e={err}/>:'Loading…'}</div></Modal>;
- const used=opts.categories.filter((c:string)=>Number(s.category_totals[c])>0);
+ const used=opts.categories.filter((c:string)=>STD_CATS.includes(c)||Number(s.category_totals[c])>0);
  const suggest:any={};Object.entries(s.checks?.lines||{}).forEach(([lid,rs]:any)=>rs.forEach((r:any)=>{if(Number(r.over)>0){(suggest[lid]=suggest[lid]||{})[r.category]=r.over}}));
  const ADV='Auto was not paid by QR (QR is preferred).';
  const reviewedLines=s.lines.map((l:any)=>{
@@ -301,7 +302,7 @@ function CompareView({id,close,changed,canWrite,openSheet}:any){
  if(!data)return <Modal title="Compare supervisor sheet" onClose={close} wide><div className="pad">{err?<ErrorText e={err}/>:'Loading…'}</div></Modal>;
  const open=data.status==='Open'&&canWrite;
  const rowsShown=data.rows.filter((r:any)=>!kind||r.kind===kind||(kind==='Undecided'&&!r.decision));
- const used=data.categories.filter((c:string)=>Number(data.recorded_totals[c])||Number(data.uploaded_totals[c])||Number(data.final_totals[c]));
+ const used=data.categories.filter((c:string)=>STD_CATS.includes(c)||Number(data.recorded_totals[c])||Number(data.uploaded_totals[c])||Number(data.final_totals[c]));
  const pending=(k:string)=>data.rows.filter((r:any)=>r.kind===k&&!r.decision);
  const bulk=(k:string,choice:string)=>decide(Object.fromEntries(pending(k).map((r:any)=>[r.id,{choice}])));
  const diff=(r:any)=>r.recorded&&r.uploaded?sum([r.uploaded.amount,'-'+r.recorded.amount]):'';
