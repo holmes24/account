@@ -95,6 +95,7 @@ def compute(db, p, *, historical=False):
     snap = records = mapping = None
     fe = None
     fe_plates = False
+    legacy_fe = False
     if snapshot:
         require(app_id, "Select the Scanify ULB for the snapshot.")
         meta = one(db, "SELECT * FROM scanify_snapshot WHERE id=?", (snapshot,))
@@ -104,8 +105,10 @@ def compute(db, p, *, historical=False):
             summary = scanify.snapshot_detail(db, snapshot)["summary"]
             fe = {json.dumps([r["emp_code"], r["emp_type"]], ensure_ascii=False, separators=(",",":")):r for r in summary}
         else:
+            require(historical or meta["kind"] == "property_counts", "Use Property counts for new wage sheets.")
             snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
-            fe_plates = wage_type == "FE wages"
+            fe_plates = wage_type == "FE wages" and not historical
+            legacy_fe = wage_type == "FE wages" and historical
             if fe_plates:
                 require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use Scanify counts only.")
         source = "Scanify snapshot"
@@ -153,7 +156,7 @@ def compute(db, p, *, historical=False):
             require(len(fe_payees) == 1 and norm(fe_payees[0].get("name")) == norm(scanify_name), "The FE wage row must use the employee from Scanify.")
             acct = dict.fromkeys(CATS)
             status = dict.fromkeys(CATS,"FE work")
-        elif fe is not None:
+        elif fe is not None or legacy_fe:
             code = item.get("book_ref")
             evidence = next((record for record in scanify.snapshot_detail(db, snapshot)["summary"]
                              if json.dumps([record["emp_code"], record["emp_type"]], ensure_ascii=False, separators=(",",":")) == code), None)
@@ -232,7 +235,7 @@ def compute(db, p, *, historical=False):
         names = [norm(x.get("name")) for x in payees_in if isinstance(x, dict)]
         require(len(names) == len(payees_in) and all(names) and len(set(names)) == len(names), f"Row {pos}: enter each payee name once.")
         days = None
-        if fe is not None:
+        if fe is not None or legacy_fe:
             if not evidence:
                 evidence = next(record for record in scanify.snapshot_detail(db, snapshot)["summary"]
                                 if json.dumps([record["emp_code"], record["emp_type"]], ensure_ascii=False, separators=(",",":")) == item.get("book_ref"))
@@ -252,7 +255,7 @@ def compute(db, p, *, historical=False):
                 unrounded = units * rate
                 explanation.append(f"{clean(payee.get('name'))}: {units} plates x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
             elif basis in {"Per day","Per FE unit"}:
-                require(days is not None, "FE units require an FE snapshot.")
+                require(days is not None or historical, "FE units require an FE snapshot.")
                 units = days
                 unrounded = units * rate
                 explanation.append(f"{clean(payee.get('name'))}: {fmt(units)} ({basis}) x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
