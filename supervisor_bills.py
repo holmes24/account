@@ -184,6 +184,49 @@ def attach(db, u, bid, p):
     return out
 
 
+def attach_to_line(db, u, line_id, name, raw):
+    """Upload a bill photo straight onto an expense line, at any step (draft, approved or paid). Amounts never change.
+    A line waiting for its bill is marked received; otherwise the photo is kept with the line."""
+    se.writer(u)
+    line = one(db, "SELECT l.*,e.supervisor,e.name sup_name,coalesce(e.status,'Draft') status FROM fs_expense_line l "
+                   "JOIN fs_expense_sheet e ON e.id=l.sheet WHERE l.id=?", (int(line_id),))
+    require(line["status"] != "Rejected", "This sheet is rejected.")
+    name = Path(str(name or "bill.jpg").replace("\\", "/")).name[:200]
+    ext = Path(name).suffix.lower()
+    require(ext in IMAGES, "Upload a photo (JPG, PNG, WEBP) or a PDF of the bill.")
+    require(0 < len(raw) <= MAX_BYTES, "Each photo must be under 15 MB.")
+    digest = hashlib.sha256(raw).hexdigest()
+    same = db.execute("SELECT b.id,b.status,b.line FROM fs_bill b WHERE b.supervisor=? AND b.digest=?", (line["supervisor"], digest)).fetchone()
+    if same and same["status"] == "Added":
+        raise ValueError("This photo is already attached" + (" to this line." if same["line"] == line["id"] else " to another expense line."))
+    if same:
+        bid = same["id"]
+    else:
+        target = DATA / "files" / digest
+        if not target.exists():
+            tmp = target.with_suffix(".tmp"); tmp.write_bytes(raw); tmp.replace(target)
+        bid = insert(db, "fs_bill", supervisor=line["supervisor"], name=name, digest=digest, uploaded_by=u["id"], uploaded_at=now(),
+                     text="", guess="{}", status="To check")
+    d = json.loads(line["details"] or "{}")
+    label = f"{se._ddmm(line['date'])} {line['description'] or ''}".strip()
+    if d.get("bill_pending"):
+        out = se.bill_status(db, u, line["id"], dict(action="received", note=f"Photo {name}", photo=bid))
+        d = json.loads(one(db, "SELECT details FROM fs_expense_line WHERE id=?", (line["id"],))["details"] or "{}")
+    else:
+        s = se._sheet_row(db, line["sheet"])
+        version = s["version"] + 1
+        db.execute("UPDATE fs_expense_sheet SET version=?,modified=? WHERE id=?", (version, now(), s["id"]))
+        se._history(db, u, s["id"], version, "Bill photo added", f"{label}: {name}. Amounts not changed.")
+        out = dict(id=s["id"], version=version)
+    d["bill_photos"] = list(dict.fromkeys([*(d.get("bill_photos") or []), bid]))
+    db.execute("UPDATE fs_expense_line SET details=? WHERE id=?", (json.dumps(d), line["id"]))
+    db.execute("UPDATE fs_bill SET status='Added', sheet=?, line=?, note=?, done_by=?, done_at=? WHERE id=?",
+               (line["sheet"], line["id"], "Uploaded on the expense line", u["id"], now(), bid))
+    audit(db, u["id"], "Uploaded bill photo on expense line", "fs_bill", bid, f"{line['sup_name']} · {name} · {label}")
+    out["bill"] = bid
+    return out
+
+
 def skip(db, u, bid, p):
     se.writer(u)
     b = one(db, "SELECT * FROM fs_bill WHERE id=?", (bid,))

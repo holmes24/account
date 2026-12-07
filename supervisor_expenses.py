@@ -787,6 +787,8 @@ def edit_sheet(db, u, sheet_id, p):
                 prev = old[lid]
                 if (prev.get("details") or {}).get("bill_received") and not line["details"].get("bill_pending"):
                     line["details"]["bill_received"] = prev["details"]["bill_received"]
+                if (prev.get("details") or {}).get("bill_photos"):
+                    line["details"]["bill_photos"] = prev["details"]["bill_photos"]
                 if any(prev[k] != line[k] for k in ("date", "description", "amounts", "payment_mode", "note", "details")):
                     changed.append(dict(before=_describe(prev), after=_describe(line), note=line["note"]))
                     db.execute("UPDATE fs_expense_line SET date=?,description=?,amounts=?,payment_mode=?,note=?,details=? WHERE id=?",

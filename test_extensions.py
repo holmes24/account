@@ -1202,7 +1202,7 @@ class SupervisorExpenses(Base):
         self.assertEqual(s["checks"]["payable_total"], "454.31")
         self.assertEqual((st["last_paid"]["amount"], st["last_paid"]["period_end"], st["last_notes"]), ("3201", "2026-08-02", []))
         self.assertEqual([a["outstanding"] for a in self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={s['supervisor']}"))["items"]], ["0"])
-        self.assertIn("adjusted", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/cancel", json=dict(reason="typo")).json()["detail"])
+        self.assertIn("reason", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/cancel", json=dict(reason="")).json()["detail"])
         row = next(x for x in self.ok(self.acct.get("/api/supervisor-expenses?pc=Nilesh%20PC"))["items"] if x["id"] == sid)
         self.assertEqual((row["payable"], row["deductions"], row["advance"]), ("454.31", "418", "2000"))
         ws = load_workbook(io.BytesIO(self.acct.get(f"/api/supervisor-expenses/{sid}/xlsx").content)).active
@@ -1336,6 +1336,55 @@ class SupervisorExpenses(Base):
         s2 = self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))
         self.ok(self.acct.post(f"/api/supervisor-expenses/{second}", json=dict(version=s2["version"], reason="amount", lines=[dict(s2["lines"][0], amounts={"Hotel / Lodge": "450"})])))
         self.assertTrue(self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["lines"][0]["details"]["bill_pending"])
+
+    def test_cancel_pay_now_line_photo_and_paid_excel_by_mode(self):
+        mk = lambda sup, a, b, lines: self.ok(self.acct.post("/api/supervisor-expenses", json=dict(
+            **(dict(supervisor=sup) if sup else dict(new_supervisor=dict(name="Extras Sup", pc_name="Extras PC"))), period_start=a, period_end=b, lines=lines)))["id"]
+        hotel = lambda d, amt, **x: dict(date=d, description="Hotel", amounts={"Hotel / Lodge": amt}, **x)
+        sheet = mk(None, "2026-11-01", "2026-11-05", [hotel("2026-11-02", "1000"), hotel("2026-11-03", "500", details=dict(bill_pending=True))])
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))
+        sup = s["supervisor"]
+        # A pay-now entered twice by mistake: cancelling it puts the money back on the draft sheet, with the reason in its history.
+        twice = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-11-02", amount="400", kind="Paid before bill",
+                                                                                    mode="Cash", note="Hotel paid on the spot")))["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/adjust", json=dict(kind="advance", advance=twice)))
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))["settlement"]["payable"], "1100")
+        self.assertIn("reason", self.acct.post(f"/api/supervisor-expenses/advances/{twice}/cancel", json=dict(reason="")).json()["detail"])
+        self.assertEqual(self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{twice}/cancel", json=dict(reason="entered twice")))["sheets"], [sheet])
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))
+        self.assertEqual((s["settlement"]["payable"], s["settlement"]["adjustments"]), ("1500", []))
+        self.assertIn("entered twice", " ".join(str(h["detail"]) for h in s["history"]))
+        # Once the sheet is approved, a pay-now taken off it cannot be cancelled until the sheet goes back to draft.
+        kept = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-11-02", amount="300", kind="Paid before bill",
+                                                                                   mode="Cash", note="Hotel advance on the spot")))["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/adjust", json=dict(kind="advance", advance=kept)))
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/action", json=dict(action="Submit")))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{sheet}/action", json=dict(action="Approve")))
+        self.assertIn("approved", self.acct.post(f"/api/supervisor-expenses/advances/{kept}/cancel", json=dict(reason="wrong")).json()["detail"])
+        # A bill photo uploaded straight on a line: a waiting line becomes received; another line keeps its photo. Amounts never change.
+        from PIL import Image
+        def png(colour):
+            b = io.BytesIO(); Image.new("RGB", (40, 30), colour).save(b, "PNG"); return b.getvalue()
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))
+        first, waiting = s["lines"][0]["id"], s["lines"][1]["id"]
+        self.assertIn("photo", self.acct.post(f"/api/supervisor-expenses/lines/{first}/photo", files=dict(file=("bill.txt", b"x", "text/plain"))).json()["detail"])
+        a = self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{waiting}/photo", files=dict(file=("late.png", png("white"), "image/png"))))["bill"]
+        b = self.ok(self.acct.post(f"/api/supervisor-expenses/lines/{first}/photo", files=dict(file=("room.png", png("blue"), "image/png"))))["bill"]
+        self.assertEqual(self.acct.post(f"/api/supervisor-expenses/lines/{first}/photo", files=dict(file=("again.png", png("blue"), "image/png"))).status_code, 400)
+        s = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))
+        d0, d1 = s["lines"][0]["details"], s["lines"][1]["details"]
+        self.assertEqual((d0["bill_photos"], d1["bill_photos"], d1["bill_received"]["photo"], d1.get("bill_pending")), ([b], [a], a, None))
+        self.assertEqual((s["status"], s["total"], s["bills_awaited"]), ("Approved", "1500", 0))
+        self.assertEqual(self.acct.get(f"/api/supervisor-expenses/bills/{b}/file").status_code, 200)
+        # Paid Excel follows the "How paid" filter.
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-11-06", mode="Cash", items=[dict(sheet=sheet, amount="200")])))
+        self.ok(self.acct.post("/api/supervisor-payments", json=dict(paid_on="2026-11-07", mode="UPI", items=[dict(sheet=sheet, utr="UPI55443322")])))
+        def modes(q):
+            ws = load_workbook(io.BytesIO(self.acct.get("/api/supervisor-payments/xlsx" + q).content)).active
+            return sorted({r[1] for r in ws.iter_rows(min_row=2, values_only=True) if r[0] != "Total"})
+        self.assertEqual(modes("?mode=Cash"), ["Cash"])
+        self.assertEqual(modes("?mode=UPI"), ["UPI"])
+        self.assertEqual(modes(""), ["Cash", "UPI"])
 
     def test_settling_a_later_upload_replaces_the_undecided_one(self):
         a = self.ok(self.acct.post("/api/supervisor-expenses", json=dict(new_supervisor=dict(name="Re Upload Sup", pc_name="Re PC"), period_start="2026-08-01",

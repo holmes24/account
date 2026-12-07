@@ -111,7 +111,7 @@ def advances(db, u, supervisor=None, open_only=False):
         a["recovered"] = fmt(sum((_d(x["amount"]) for x in db.execute("SELECT amount FROM fs_advance_back WHERE advance=?", (a["id"],))), Decimal(0)))
         a["returns"] = rows(db, "SELECT date,amount,mode,reference FROM fs_advance_back WHERE advance=? ORDER BY id", (a["id"],))
         a["adjusted"] = fmt(used - _d(a["recovered"]))
-        a["against"] = rows(db, "SELECT j.sheet,j.amount,e.period_start,e.period_end FROM fs_adjust j JOIN fs_expense_sheet e ON e.id=j.sheet "
+        a["against"] = rows(db, "SELECT j.sheet,j.amount,e.period_start,e.period_end,coalesce(e.status,'Draft') status FROM fs_adjust j JOIN fs_expense_sheet e ON e.id=j.sheet "
                                 "WHERE j.advance=? ORDER BY j.id", (a["id"],))
         a["due"] = _due(a["date"])
         a["overdue"] = not a["cancelled"] and _d(a["outstanding"]) > 0 and a["due"] < _today()
@@ -161,13 +161,27 @@ def cancel_advance(db, u, aid, p):
     se.writer(u)
     a = one(db, "SELECT * FROM fs_advance WHERE id=?", (aid,))
     require(not a["cancelled"], "This advance is already cancelled.")
-    require(not db.execute("SELECT 1 FROM fs_adjust WHERE advance=? UNION SELECT 1 FROM fs_advance_back WHERE advance=?", (aid, aid)).fetchone(),
-            "This advance is already adjusted on an expense sheet or partly returned. Remove that first.")
+    require(not db.execute("SELECT 1 FROM fs_advance_back WHERE advance=?", (aid,)).fetchone(),
+            "Part of this money is recorded as returned by the supervisor. Remove that first.")
+    # A mistaken entry (wrong amount, entered twice) can be cancelled even after it was taken off a sheet,
+    # as long as that sheet is not approved yet: the amount goes back on the sheet, with a line in its history.
+    used = rows(db, "SELECT j.id,j.sheet,j.amount,e.period_start,e.period_end,coalesce(e.status,'Draft') status FROM fs_adjust j "
+                    "JOIN fs_expense_sheet e ON e.id=j.sheet WHERE j.advance=?", (aid,))
+    for j in used:
+        require(j["status"] in ("Draft", "Submitted"),
+                f"This money is taken off the sheet for {_ddmm(j['period_start'])} to {_ddmm(j['period_end'])}, which is already "
+                + ("approved. Return that sheet to draft first, with the reason." if j["status"] == "Approved" else "rejected."))
     reason = clean(p.get("reason"), 500)
     require(len(reason) >= 3, "Give the reason for cancelling this advance (for example, entered twice).")
+    what = "Advance" if a["kind"] != "Paid before bill" else "Paid before bill"
+    for j in used:
+        db.execute("DELETE FROM fs_adjust WHERE id=?", (j["id"],))
+        _bump_history(db, u, j["sheet"], f"{what} entry cancelled",
+                      f"{_inr(j['amount'])} of {_ddmm(a['date'])} put back on this sheet: {reason}")
     db.execute("UPDATE fs_advance SET cancelled=?,cancel_reason=? WHERE id=?", (now(), reason, aid))
-    audit(db, u["id"], "Cancelled advance entry", "fs_advance", aid, f"{_inr(a['amount'])} on {_ddmm(a['date'])}: {reason}")
-    return dict(id=aid)
+    audit(db, u["id"], "Cancelled advance entry", "fs_advance", aid, f"{_inr(a['amount'])} on {_ddmm(a['date'])}: {reason}"
+          + (f" (put back on {len(used)} sheet{'s' if len(used) > 1 else ''})" if used else ""))
+    return dict(id=aid, sheets=[j["sheet"] for j in used])
 
 
 def recover_advance(db, u, aid, p):

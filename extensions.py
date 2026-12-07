@@ -371,6 +371,12 @@ def build_router(user):
         with transaction() as db:
             return se.bill_status(db, u, lid, p)
 
+    @r.post("/supervisor-expenses/lines/{lid}/photo")
+    async def fs_line_photo(lid: int, file: UploadFile = File(...), u=Depends(user)):
+        raw = await file.read(sb.MAX_BYTES + 1)
+        with transaction() as db:
+            return sb.attach_to_line(db, u, lid, file.filename, raw)
+
     @r.get("/supervisor-expenses/statement/{sid}")
     def fs_statement(sid: int, u=Depends(user)):
         with connect() as db:
@@ -435,9 +441,9 @@ def build_router(user):
             return sp.listing(db, u, start, end, search, pc, reversed == "1", mode)
 
     @r.get("/supervisor-payments/xlsx")
-    def fs_pay_xlsx(start: str = "", end: str = "", search: str = "", pc: str = "", u=Depends(user)):
+    def fs_pay_xlsx(start: str = "", end: str = "", search: str = "", pc: str = "", mode: str = "", u=Depends(user)):
         with connect() as db:
-            raw = sp.xlsx(db, u, start=start, end=end, search=search, pc=pc)
+            raw = sp.xlsx(db, u, start=start, end=end, search=search, pc=pc, mode=mode)
         return _file(raw, "Paid-supervisor-expenses.xlsx")
 
     @r.get("/supervisor-payments/counts")
