@@ -429,13 +429,16 @@ def employees(db, u, source="", ulb="", search="", limit=60):
             seen.add(key)
             out.append(dict(name=name, code=str(code or ""), ulb=place or "", source=kind))
 
-    if source in ("", "Scanify"):
-        for r in rows(db, "SELECT e.name,e.qr_emp_id code,coalesce(nullif(u.local_ulb,''),u.name,e.app_id) ulb FROM scanify_employee e "
-                          "LEFT JOIN scanify_ulb u ON u.app_id=e.app_id WHERE e.missing_since IS NULL ORDER BY e.name COLLATE NOCASE"):
-            add(r["name"], r["code"], r["ulb"], "Scanify")
-    if source in ("", "FE"):
-        for r in rows(db, "SELECT DISTINCT emp_name name,emp_code code,ulb_name ulb FROM scanify_fe_work ORDER BY emp_name COLLATE NOCASE"):
-            add(r["name"], r["code"], r["ulb"], "FE")
+    if source in ("", "Scanify", "FE"):
+        from scanify import worker_type
+        workers = rows(db, "SELECT e.name,e.qr_emp_id code,coalesce(nullif(u.local_ulb,''),u.name,e.app_id) ulb FROM scanify_employee e "
+                           "LEFT JOIN scanify_ulb u ON u.app_id=e.app_id WHERE e.missing_since IS NULL "
+                           "UNION SELECT p.emp_name,p.qr_emp_id,coalesce(nullif(u.local_ulb,''),u.name,s.app_id) FROM scanify_property_count p "
+                           "JOIN scanify_snapshot s ON s.id=p.snapshot LEFT JOIN scanify_ulb u ON u.app_id=s.app_id WHERE s.status='Current'")
+        for r in workers:
+            kind = "FE" if worker_type(r["name"]) == "FE" else "Scanify"
+            if source in ("", kind):
+                add(r["name"], r["code"], r["ulb"], kind)
     if source in ("", "Field supervisor"):
         for r in rows(db, "SELECT name,code,ulb FROM fs_supervisor WHERE archived IS NULL ORDER BY name COLLATE NOCASE"):
             add(r["name"], r["code"], r["ulb"], "Field supervisor")

@@ -19,8 +19,9 @@ export function SnapshotCounts({snap,doc,ulb,ready,overrides,updateStaff}:any){
   if(doc)api('wages/field-source?doc='+encodeURIComponent(doc)).then(data=>{if(active)S(data)}).catch(e=>{if(active)E(e.message)});
   return ()=>{active=false};
  },[doc]);
- const employees=snap.records||[];
- const groups=(source?.records||[]).filter(g=>norm(g.ulb)===norm(ulb)&&g.daily?.length&&g.daily.every(d=>d.date>=snap.from_date&&d.date<=snap.to_date));
+ const employees=(snap.records||[]).filter(r=>r.worker_type==='Regular');
+ const feNames=new Set((snap.records||[]).filter(r=>r.worker_type==='FE').map(r=>norm(r.emp_name)));
+ const groups=(source?.records||[]).filter(g=>!feNames.has(norm(g.identity))&&norm(g.ulb)===norm(ulb)&&g.daily?.length&&g.daily.every(d=>d.date>=snap.from_date&&d.date<=snap.to_date));
  const rows=groups.map(g=>{
   const matches=employees.filter(r=>norm(r.emp_name)===norm(g.identity));
   const id=assign[g.key]??(matches.length===1?String(matches[0].qr_emp_id):'');
@@ -46,7 +47,7 @@ export function SnapshotCounts({snap,doc,ulb,ready,overrides,updateStaff}:any){
  <tr><th>Supervisor</th>{cats.map(c=><td key={c}>{g.counts?.[c]??'—'}</td>)}</tr>
  <tr><th>Scanify</th>{cats.map(c=><td key={c}>{employee?.categories?.[c.toUpperCase()]?.value??'Unmapped / missing'}</td>)}</tr>
  <tr><th>Lower count</th>{cats.map(c=>{const n=employee?.categories?.[c.toUpperCase()]?.value;return <td key={c}>{n!=null&&g.counts?.[c]!=null?Math.min(Number(n),Number(g.counts[c])):'—'}</td>})}</tr></tbody></table></div>)}
- {source&&!source.ocr&&rows.length>0&&<button className="primary" disabled={!complete} onClick={()=>ready(selected.map(({g,id,employee})=>({qr_emp_id:id,label:g.identity,actual_staff:overrides[id]??employee.emp_name,field:{...g.counts},book_ref:g.reference,payees:approvalWorkers(overrides[id]||employee.emp_name,g.persons)})))}>Continue to worker rates</button>}
+ {source&&!source.ocr&&rows.length>0&&<button className="primary" disabled={!complete} onClick={()=>ready(selected.map(({g,id,employee})=>({qr_emp_id:id,label:g.identity,role:employee.engagement,actual_staff:overrides[id]??employee.emp_name,field:{...g.counts},book_ref:g.reference,payees:approvalWorkers(overrides[id]||employee.emp_name,g.persons)})))}>Continue to worker rates</button>}
  {(error||source?.ocr)&&<><Note>Review this source manually before entering wages. Structured daily spreadsheets can fill the comparison automatically.</Note><button className="soft" onClick={()=>ready([])}>Open manual comparison</button></>}
  </>}</Section>
 }

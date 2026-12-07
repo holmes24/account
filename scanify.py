@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS scanify_employee(
  name TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, missing_since TEXT,
  created TEXT NOT NULL, modified TEXT NOT NULL, UNIQUE(app_id,qr_emp_id));
 CREATE INDEX IF NOT EXISTS ix_scanify_employee_name ON scanify_employee(app_id,name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS scanify_non_contractor(
+ app_id TEXT NOT NULL, employee_key TEXT NOT NULL, PRIMARY KEY(app_id,employee_key));
 CREATE TABLE IF NOT EXISTS scanify_job(
  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, app_id TEXT, params TEXT NOT NULL,
  status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
@@ -944,6 +946,30 @@ def update_ulb(db, u, app_id, p):
     return app_id
 
 
+def worker_type(name):
+    return "FE" if re.search(r"\bfe\s*\)?\s*$", name or "", re.I) else "Regular"
+
+
+def classify_workers(db, app_id, records, name_field, id_field):
+    exceptions = {r[0] for r in db.execute("SELECT employee_key FROM scanify_non_contractor WHERE app_id=?", (app_id,))}
+    for record in records:
+        record["worker_type"] = worker_type(record[name_field])
+        record["employee_key"] = ("fe:" if id_field == "emp_code" else "qr:") + str(record[id_field])
+        record["engagement"] = "Other than contractor" if record["employee_key"] in exceptions else "Contractor"
+
+
+def set_engagement(db, u, app_id, employee_key, engagement):
+    from accounts import finance
+    finance(u)
+    require(engagement in ("Contractor", "Other than contractor"), "Choose a hiring type.")
+    require(db.execute("SELECT 1 FROM scanify_ulb WHERE app_id=?", (app_id,)).fetchone(), "Select a Scanify ULB.")
+    if engagement == "Contractor":
+        db.execute("DELETE FROM scanify_non_contractor WHERE app_id=? AND employee_key=?", (app_id, employee_key))
+    else:
+        db.execute("INSERT OR IGNORE INTO scanify_non_contractor VALUES (?,?)", (app_id, employee_key))
+    audit(db, u["id"], "Updated worker hiring type", "scanify_ulb", app_id, f"Worker {employee_key}: {engagement}")
+
+
 def list_employees(db, app_id, search=""):
     require(str(app_id).isdigit(), "Select a ULB.")
     sql = "SELECT * FROM scanify_employee WHERE app_id=?"
@@ -952,6 +978,7 @@ def list_employees(db, app_id, search=""):
         sql += " AND (name LIKE ? OR CAST(qr_emp_id AS TEXT)=?)"; args += [f"%{search}%", search]
     data = rows(db, sql + " ORDER BY name COLLATE NOCASE,qr_emp_id LIMIT 3000", args)
     names = {}
+    classify_workers(db, app_id, data, "name", "qr_emp_id")
     for e in data:
         names[e["name"].casefold().strip()] = names.get(e["name"].casefold().strip(), 0) + 1
     for e in data:
@@ -980,6 +1007,7 @@ def snapshot_detail(db, sid):
         mapping = active_mapping(db)
         records = rows(db, "SELECT * FROM scanify_property_count WHERE snapshot=? ORDER BY emp_name COLLATE NOCASE,qr_emp_id", (sid,))
         records = [r for r in records if any(r[field] != 0 for field in COUNT_FIELDS.values())]
+        classify_workers(db, snap["app_id"], records, "emp_name", "qr_emp_id")
         for r in records:
             r["issues"] = json.loads(r["issues"])
             r["categories"] = map_counts(r, mapping)
@@ -997,6 +1025,7 @@ def snapshot_detail(db, sid):
             r["issues"] = json.loads(r["issues"])
         snap["records"] = records
         snap["summary"] = fe_summary(records)
+        classify_workers(db, snap["app_id"], snap["summary"], "emp_name", "emp_code")
     else:
         snap["records"] = json.loads(one(db, "SELECT payload FROM scanify_snapshot WHERE id=?", (sid,))["payload"])
     return snap

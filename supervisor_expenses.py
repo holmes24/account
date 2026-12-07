@@ -540,6 +540,11 @@ def detail(db, u, sheet_id):
     reader(u)
     s = _sheet_row(db, sheet_id)
     s["lines"] = _lines(db, sheet_id)
+    bills_by_line = {}
+    for bill in rows(db, "SELECT id,name,line FROM fs_bill WHERE sheet=? ORDER BY id", (sheet_id,)):
+        bills_by_line.setdefault(bill["line"], []).append(bill)
+    for line in s["lines"]:
+        line["bills"] = bills_by_line.get(line["id"], [])
     s["category_totals"], s["total"] = _totals(s["lines"])
     s["history"] = rows(db, "SELECT h.version,h.event,h.detail,h.time,coalesce(p.name,'') actor FROM fs_expense_history h "
                             "LEFT JOIN person p ON p.id=h.actor WHERE h.sheet=? ORDER BY h.id DESC", (sheet_id,))

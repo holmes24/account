@@ -79,7 +79,7 @@ function EmployeePicker({f,onType,onPick,onUlbs,person='worker'}:any){
   {open&&<div role="listbox" style={{position:'absolute',top:'100%',left:0,right:0,zIndex:30,maxHeight:280,overflowY:'auto',background:'var(--panel, #fff)',border:'1px solid #cfd8dc',borderRadius:8,boxShadow:'0 8px 24px rgba(0,0,0,.12)'}}>
    {items.length?items.map((e,i)=><button type="button" role="option" key={i} onMouseDown={ev=>ev.preventDefault()} onClick={()=>{onPick(e);O(false)}} style={{display:'block',width:'100%',textAlign:'left',padding:'7px 10px',border:0,borderBottom:'1px solid #eef2f3',background:'transparent',cursor:'pointer'}}>
     <b>{e.name}</b>{e.has_bank&&<span className="pill good" style={{marginLeft:6}}>bank saved</span>}<small className="block muted">{[e.source,e.code&&'Code '+e.code,e.ulb].filter(Boolean).join(' · ')}</small></button>)
-   :<p className="muted small" style={{padding:'8px 10px',margin:0}}>{busy?'Loading…':src==='FE'?'No FE record matches. FE names come from FE work fetched in Scanify Data; fetch that ULB and period there, or type the name.':'No match. Check the ULB, or type the name.'}</p>}</div>}
+   :<p className="muted small" style={{padding:'8px 10px',margin:0}}>{busy?'Loading…':src==='FE'?'No FE record matches. FE names come from Scanify property counts; fetch that ULB and period there, or type the name.':'No match. Check the ULB, or type the name.'}</p>}</div>}
  </label>
 }
 

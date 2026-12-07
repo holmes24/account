@@ -107,6 +107,12 @@ def build_router(user):
         with connect() as db:
             return scanify.list_employees(db, app_id, search)
 
+    @r.post("/scanify/engagement")
+    def scanify_engagement(p: dict, u=Depends(user)):
+        with transaction() as db:
+            scanify.set_engagement(db, u, p["app_id"], p["employee_key"], p["engagement"])
+        return {"saved": True}
+
     @r.post("/scanify/jobs")
     def scanify_job(p: dict, u=Depends(user)):
         with transaction() as db:

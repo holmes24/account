@@ -27,7 +27,8 @@ export function ScanifyData({s,useForComparison}:any){
 
 function Fetch({s,useForComparison}:any){
  const [status,,reloadStatus]=useLoad<any>('integrations/scanify');
- const [app,A]=useState(''),[ulb,U]=useState<any>(null),[emp,E]=useState('-1'),[from,F]=useState(''),[to,To]=useState(''),[kind,K]=useState('property_counts'),[err,Er]=useState(''),[doc,D]=useState('');
+ const [app,A]=useState(''),[ulb,U]=useState<any>(null),[emp,E]=useState('-1'),[from,F]=useState(''),[to,To]=useState(''),[err,Er]=useState(''),[doc,D]=useState('');
+ const kind='property_counts';
  const [employees]=useLoad<any[]>(app&&app!=='all'?'scanify/employees?app_id='+app:null,[app]);
  const [snapId,Snap]=useState<number|null>(null);
  const [job,J]=useJob(()=>{reloadStatus()});
@@ -35,14 +36,13 @@ function Fetch({s,useForComparison}:any){
  const start=async()=>{Snap(null);const r=await api('scanify/jobs',{kind,app_id:app==='all'?null:app,all_ulbs:app==='all',from_date:from,to_date:to,user_id:emp,search:''});J(await api('scanify/jobs/'+r.id))};
  const sheets=(s.documents||[]).filter(d=>/\.(xlsx|xls|csv)$/i.test(d.name));
  return <div className="wb-grid">
- <Section title="Retrieve Scanify data" sub="Data is fetched on the server in the background. Fetching never creates wages, approves a claim or records a payment."
+ <Section title="Retrieve Scanify data" sub="Fetch property counts for regular and FE workers together. A name ending in FE identifies an FE worker."
   actions={status&&<Pill v={status.state}/>}>
   {status&&!status.token_configured&&<Note kind="warn">Scanify is not configured. A Signatory can add the token under Integrations. You can still import an Excel export below.</Note>}
   {status&&kind==='property_counts'&&!status.house_configured&&<Note kind="warn">The House Scanify details URL is not configured. Set the House URL in Integrations or import an export.</Note>}
   <div className="fields four">
    <L label="ULB" wide><UlbPicker allowAll value={app} onChange={(v,u)=>{A(v);U(u);E('-1')}}/></L>
-   <L label="Data type"><select value={kind} onChange={e=>K(e.target.value)}><option value="property_counts">Property counts (House Scanify)</option><option value="fe_work">FE work</option></select></L>
-   <L label="Employee">{kind==='property_counts'?<select value={emp} onChange={e=>E(e.target.value)}><option value="-1">All employees (-1)</option>{(employees||[]).map(x=><option key={x.id} value={x.qr_emp_id}>{x.name} · {x.qr_emp_id}{x.duplicate_name?' (same name as another ID)':''}</option>)}</select>:<input disabled value="All (FE API has no employee filter)"/>}</L>
+   <L label="Employee"><select value={emp} onChange={e=>E(e.target.value)}><option value="-1">All employees (-1)</option>{(employees||[]).map(x=><option key={x.id} value={x.qr_emp_id}>{x.name} · {x.qr_emp_id}{x.duplicate_name?' (same name as another ID)':''}</option>)}</select></L>
    <L label="From date"><input type="date" value={from} onChange={e=>F(e.target.value)}/></L>
    <L label="To date"><input type="date" value={to} onChange={e=>To(e.target.value)}/></L>
   </div>
@@ -50,7 +50,7 @@ function Fetch({s,useForComparison}:any){
   <Note>Long date ranges can take several minutes. You can leave this page; the job continues and appears in the history. Overlapping periods are stored as separate snapshots and are never added together.</Note>
   <JobBanner job={job}/>
   <h3 className="mt">Import Excel fallback</h3>
-  <p className="muted">Upload the Scanify export in Document intake first. Columns must use the Scanify names (qrEmpId, qrEmpName, HouseCount … or date, EmpCode, EmpName, EmpType, ULB_Name, Total).</p>
+  <p className="muted">Upload the Scanify export in Document intake first. Columns must use the Scanify names (qrEmpId, qrEmpName, HouseCount …).</p>
   <div className="fields four"><L label="Export file" wide><select value={doc} onChange={e=>D(e.target.value)}><option value="">Select spreadsheet…</option>{sheets.map(d=><option key={d.id} value={d.id}>{d.name} · {ddmmyyyy(d.received)}</option>)}</select></L></div>
   <Busy cls="soft" label="Import as snapshot" disabled={!doc||!app||app==='all'||!from||!to} run={async()=>{const r=await api('scanify/import',{kind,doc:Number(doc),app_id:app,from_date:from,to_date:to});Snap(r.id);if(r.issues?.length)Er(r.issues.length+' rows need review. Open the snapshot to see them.')}}/>
   <ErrorText e={err}/>
@@ -67,30 +67,42 @@ function Snapshots({useForComparison}:any){
 }
 
 export function SnapshotView({id,useForComparison}:any){
- const [snap,err]=useLoad<any>('scanify/snapshots/'+id,[id]);const [only,O]=useState('');
+ const [snap,err,reload]=useLoad<any>('scanify/snapshots/'+id,[id]);const [only,O]=useState('');
  if(err)return <ErrorText e={err}/>;if(!snap)return <p className="muted">Loading snapshot…</p>;
  const records=(snap.records||[]).filter(r=>!only||(only==='issues'?(r.issues?.length):only==='unmapped'?String(r.mapping_status).startsWith('Unmapped'):true));
  return <Section title={`Snapshot #${snap.id} · ${kinds[snap.kind]}`} sub={`${snap.ulb_name||snap.app_id||''} · ${ddmmyyyy(snap.from_date)} to ${ddmmyyyy(snap.to_date)} · ${snap.source} · fetched ${stamp(snap.fetched)}`}
-  actions={<><Pill v={snap.status}/><a className="soft small" href={`/api/scanify/snapshots/${snap.id}/xlsx`}><Download size={14}/>Export to Excel</a>{['property_counts','fe_work'].includes(snap.kind)&&useForComparison&&<button className="primary small" onClick={()=>useForComparison(snap)}>Use selected snapshot for wage comparison <ArrowRight size={14}/></button>}</>}>
+  actions={<><Pill v={snap.status}/><a className="soft small" href={`/api/scanify/snapshots/${snap.id}/xlsx`}><Download size={14}/>Export to Excel</a>{snap.kind==='property_counts'&&useForComparison&&<><button className="primary small" onClick={()=>useForComparison(snap)}>Regular wage comparison <ArrowRight size={14}/></button>{snap.records.some(r=>r.worker_type==='FE')&&<button className="soft small" onClick={()=>useForComparison({...snap,wage_type:'FE wages'})}>Prepare FE wages</button>}</>}</>}>
   {snap.overlaps?.length>0&&<Note kind="warn">Other current snapshots overlap this period (#{snap.overlaps.map(o=>o.id).join(', #')}). Their counts may already be aggregated; they are not added together.</Note>}
   {snap.kind==='property_counts'&&<><div className="row gap"><select value={only} onChange={e=>O(e.target.value)} aria-label="Show"><option value="">All records</option><option value="issues">Records with issues</option><option value="unmapped">Unmapped categories</option></select><span className="muted small">House, street and liquid totals include their respective master plates.</span></div>
   <DataTable rows={records} cols={[{key:'qr_emp_id',label:'Employee ID',num:true},{key:'emp_name',label:'Employee Name',render:r=><>{r.emp_name}{r.identities?.length?<small className="block">works: {r.identities.map(i=>i.actual_name).join(', ')}</small>:null}</>},
-   ...[['house','House Count'],['street','Street Count'],['liquid','Liquid Count'],['dump','Dump Count'],['point','Point Count'],['master_plate','Master Plate Count'],['street_master_plate','Street Master Plate Count'],['liquid_master_plate','Liquid Master Plate Count']].map(([k,l])=>({key:k,label:l,num:true,render:(r:any)=>r[k]===null?<span className="missing">missing</span>:r[k]})),
+   ...workerColumns(snap.app_id,reload), ...[['house','House Count'],['street','Street Count'],['liquid','Liquid Count'],['dump','Dump Count'],['point','Point Count'],['master_plate','Master Plate Count'],['street_master_plate','Street Master Plate Count'],['liquid_master_plate','Liquid Master Plate Count']].map(([k,l])=>({key:k,label:l,num:true,render:(r:any)=>r[k]===null?<span className="missing">missing</span>:r[k]})),
    {key:'mapping_status',label:'Mapping Status',render:r=><><Pill v={r.mapping_status}/>{r.issues?.length?<small className="block warn">{r.issues.join('; ')}</small>:null}</>}]}/></>}
   {snap.kind==='fe_work'&&<><h3>Period-wise totals</h3><Note>The meaning of Total and EmpType is not confirmed by the provider. Totals are shown as recorded and are not treated as attendance days or wages.</Note>
-   <DataTable rows={snap.summary} cols={[{key:'emp_code',label:'EmpCode'},{key:'emp_name',label:'EmpName'},{key:'emp_type',label:'EmpType'},{key:'ulb_name',label:'ULB_Name'},{key:'first',label:'First date',date:true},{key:'last',label:'Last date',date:true},{key:'days',label:'Days with records',num:true},{key:'total',label:'Period Total',num:true},{key:'issues',label:'Rows needing review',num:true}]}/>
+   <DataTable rows={snap.summary} cols={[{key:'emp_code',label:'EmpCode'},{key:'emp_name',label:'EmpName'},...workerColumns(snap.app_id,reload),{key:'emp_type',label:'EmpType'},{key:'ulb_name',label:'ULB_Name'},{key:'first',label:'First date',date:true},{key:'last',label:'Last date',date:true},{key:'days',label:'Days with records',num:true},{key:'total',label:'Period Total',num:true},{key:'issues',label:'Rows needing review',num:true}]}/>
    <h3 className="mt">Daily records</h3><DataTable rows={snap.records} cols={[{key:'work_date',label:'Date',render:r=>r.work_date?ddmmyyyy(r.work_date):<span className="missing">{r.source_date}</span>},{key:'emp_code',label:'EmpCode'},{key:'emp_name',label:'EmpName'},{key:'emp_type',label:'EmpType'},{key:'ulb_name',label:'ULB_Name'},{key:'total',label:'Total',num:true},{key:'issues',label:'Review',render:r=>r.issues?.length?<small className="warn">{r.issues.join('; ')}</small>:'—'}]}/></>}
   {['ulbs','employees'].includes(snap.kind)&&<DataTable rows={snap.records} cols={Object.keys(snap.records[0]||{}).map(k=>({key:k,label:k}))}/>}
  </Section>
+}
+
+function workerColumns(app:string,reload:()=>void){
+ return [{key:'worker_type',label:'Worker type'},{key:'engagement',label:'Hiring type',render:r=><HiringType row={r} app={app} reload={reload}/>}];
+}
+
+function HiringType({row,app,reload}:any){
+ const [busy,B]=useState(false),[error,E]=useState('');
+ return <><select aria-label={'Hiring type for '+(row.name||row.emp_name)} value={row.engagement} disabled={busy} onChange={async e=>{
+  const engagement=e.target.value;B(true);E('');
+  try{await api('scanify/engagement',{app_id:app,employee_key:row.employee_key,engagement});await reload()}catch(x:any){E(x.message)}finally{B(false)}
+ }}><option>Contractor</option><option>Other than contractor</option></select><ErrorText e={error}/></>;
 }
 
 function Identities({s}:any){
  const [app,A]=useState('');const [employees,,loadE]=useLoad<any[]>(app?'scanify/employees?app_id='+app:null,[app]);const [ids,,loadI]=useLoad<any[]>(app?'scanify/identities?app_id='+app:null,[app]);
  const [form,F]=useState<any>(null),[err,E]=useState('');
  const people=(s.people||[]).filter(p=>!['Accounts','Signatory','Auditor'].includes(p.role));
- return <div className="wb-grid"><Section title="Scanify employees" sub="Identity is AppId + qrEmpId. Names are never used as unique identifiers; duplicate names are marked.">
+ return <div className="wb-grid"><Section title="Scanify employees" sub="Names ending in FE are FE workers. All others are regular workers. Change the hiring type when the hiring team confirms an exception.">
   <UlbPicker value={app} onChange={v=>A(v)}/>
-  {app&&<DataTable rows={employees||[]} cols={[{key:'qr_emp_id',label:'qrEmpId',num:true},{key:'name',label:'Scanify name',render:r=><>{r.name}{r.duplicate_name&&<small className="warn block">same name as another ID</small>}</>},{key:'last_seen',label:'Last seen',render:r=>stamp(r.last_seen)},{key:'missing_since',label:'Status',render:r=>r.missing_since?<Pill v="No longer listed"/>:<Pill v="Current"/>},{key:'act',label:'',render:r=><button className="soft small" onClick={()=>F({qr_emp_id:r.qr_emp_id,scanify_name:r.name,relation:'Works under this ID',effective_from:'',actual_name:'',person:'',note:''})}>Map working person</button>}]}/>}
+  {app&&<DataTable rows={employees||[]} cols={[{key:'qr_emp_id',label:'qrEmpId',num:true},{key:'name',label:'Scanify name',render:r=><>{r.name}{r.duplicate_name&&<small className="warn block">same name as another ID</small>}</>},...workerColumns(app,loadE),{key:'last_seen',label:'Last seen',render:r=>stamp(r.last_seen)},{key:'missing_since',label:'Status',render:r=>r.missing_since?<Pill v="No longer listed"/>:<Pill v="Current"/>},{key:'act',label:'',render:r=><button className="soft small" onClick={()=>F({qr_emp_id:r.qr_emp_id,scanify_name:r.name,relation:'Works under this ID',effective_from:'',actual_name:'',person:'',note:''})}>Map working person</button>}]}/>}
  </Section>
  {form&&<Section title={`Map Scanify ID ${form.qr_emp_id} (${form.scanify_name})`} sub="The original Scanify record is not changed. Accounts confirms the mapping separately.">
   <div className="fields four"><L label="Relation"><select value={form.relation} onChange={e=>F({...form,relation:e.target.value})}>{['Self','Works under this ID','Shared team'].map(x=><option key={x}>{x}</option>)}</select></L>
