@@ -64,6 +64,8 @@ export function Upload({close,finish}:any){
 }
 export function Document({d,close,newClaim,refresh,people=[],finance=false}:any){
  let r=d.result||{},link='/api/documents/'+d.id+'/original',photo=/\.(jpe?g|png|webp)$/i.test(d.name);
+ const [highlight,setHighlight]=useState<number|null>(null);
+ const bounds=highlight==null?null:r.uncertain?.[highlight]?.bounds;
  const expenseGroups=new Map<string,any[]>();
  for(const row of r.candidates||[]){
   if(row.kind!=='Expenses'||!row.locator?.includes(' · row '))continue;
@@ -71,7 +73,7 @@ export function Document({d,close,newClaim,refresh,people=[],finance=false}:any)
   if(!expenseGroups.has(tab))expenseGroups.set(tab,[]);
   expenseGroups.get(tab)!.push(row);
  }
- return <Modal title={d.name} sub={[d.channel,d.status,r.method].filter(Boolean).join(' · ')} onClose={close} wide><div className="pad"><div className="row"><a className="soft" href={link} target="_blank" rel="noreferrer"><ExternalLink size={15}/>Open original</a>{d.status==='Needs attention'&&<button className="soft" onClick={async()=>{await api('documents/'+d.id+'/retry',{});await refresh();close()}}>Retry extraction</button>}</div>{d.error&&<p className="error">{d.error}</p>}{r.notice&&<p>{r.notice}</p>}<div className="preview">{photo?<img src={link} alt="Original document"/>:/\.pdf$/i.test(d.name)?<iframe src={link} title="Original PDF"/>:null}<CellPreview text={r.text}/></div>{finance&&<DocumentReview id={d.id} people={people}/>}<h3>Draft entries</h3>{Array.from(expenseGroups,([tab,entries])=>{
+ return <Modal title={d.name} sub={[d.channel,d.status,r.method].filter(Boolean).join(' · ')} onClose={close} wide><div className="pad"><div className="row"><a className="soft" href={link} target="_blank" rel="noreferrer"><ExternalLink size={15}/>Open original</a>{d.status==='Needs attention'&&<button className="soft" onClick={async()=>{await api('documents/'+d.id+'/retry',{});await refresh();close()}}>Retry extraction</button>}</div>{d.error&&<p className="error">{d.error}</p>}{r.notice&&<p>{r.notice}</p>}{r.uncertain?.length>0&&<details className="ocrReview"><summary>Check unclear text against the original ({r.uncertain.length})</summary><ul>{r.uncertain.map((w,i)=><li key={i}>{photo&&w.bounds?<button className="textbtn" aria-pressed={highlight===i} onClick={()=>setHighlight(highlight===i?null:i)}>{w.text}</button>:<>Page {w.page} · {w.text}</>}</li>)}</ul></details>}<div className="preview">{photo?<div className="ocrPhoto"><img src={link} alt="Original document"/>{bounds&&<span aria-hidden="true" style={{left:bounds[0]*100+'%',top:bounds[1]*100+'%',width:(bounds[2]-bounds[0])*100+'%',height:(bounds[3]-bounds[1])*100+'%'}}/>}</div>:/\.pdf$/i.test(d.name)?<iframe src={link} title="Original PDF"/>:null}<CellPreview text={r.text}/></div>{finance&&<DocumentReview id={d.id} people={people}/>}<h3>Draft entries</h3>{Array.from(expenseGroups,([tab,entries])=>{
   if(entries.length>200||entries.some(x=>!x.date||!x.amount))return <p key={tab}>Review the entries from {tab} individually and confirm their dates.</p>;
   const dates=entries.map(x=>x.date).sort();
   return <button key={tab} className="primary" onClick={()=>newClaim({kind:'Expenses',lines:entries,start:dates[0],end:dates[dates.length-1],description:d.name+' · '+tab,source:d.id})}>Review {tab} ({entries.length} expense lines)</button>

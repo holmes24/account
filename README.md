@@ -144,3 +144,14 @@ and the Scanify connection key are not included.
 
 To refresh the snapshot from the live data, stop the server and copy `data\accounts.sqlite3`
 and `data\files` into `data-snapshot\`.
+
+### Reviewed OCR and browser checks
+
+FieldLedger uses a separate CPU OCR environment so the optional model dependencies do not affect the accounts server. On Windows, run these commands from the project folder:
+
+    .\.venv\Scripts\python.exe -m venv .venv-ocr
+    .\.venv-ocr\Scripts\python.exe -m pip install -r requirements-ocr.txt
+
+The first PaddleOCR run downloads the English recognition and mobile detection models. Photos and rendered PDF pages are processed locally. In automatic mode a failed Paddle run falls back to Tesseract. Set FIELDLEDGER_OCR_ENGINE to paddle or tesseract to select an engine explicitly before starting the server. In Uploaded files, open a processed photo and expand the unclear text list to highlight a reading on the original. Recognition scores help locate ambiguous text; the auditor still confirms the amount and column.
+
+After installing the application requirements and Chrome, run npm ci, npm run build, and npm run test:browser. The browser tests launch a disposable workspace on port 18784 and run axe on the signed-in dashboard and claim analytics. Run node browser-tests/devtools-smoke.cjs to verify the live workspace on port 8784 with an isolated Chrome DevTools MCP profile. npm run devtools starts the MCP server over standard input/output.

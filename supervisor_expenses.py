@@ -169,9 +169,14 @@ def resolve(db, u, p):
     if fs_name:
         found = rows(db, "SELECT s.id,s.pc,s.ulb,s.phone,coalesce(c.name,'') pc_name FROM fs_supervisor s LEFT JOIN fs_pc c ON c.id=s.pc "
                          "WHERE s.name=? COLLATE NOCASE ORDER BY s.archived IS NOT NULL, s.id", (fs_name,))
-        if pc_name:
+        if p.get("supervisor") is not None:
+            found = [x for x in found if x["id"] == p["supervisor"]]
+            require(found and (not pc_name or not found[0]["pc_name"] or found[0]["pc_name"].casefold() == pc_name.casefold()),
+                    "The selected supervisor no longer matches this name and coordinator. Select the supervisor again.")
+        elif pc_name:
             # Same name under another PC is a different person; a supervisor saved without a PC is the same one.
             found = [x for x in found if x["pc_name"].casefold() == pc_name.casefold()] or [x for x in found if not x["pc_name"]]
+        require(len(found) <= 1, "Several supervisors share this name. Select the supervisor by ID and coordinator.")
         if found:
             s = found[0]
             db.execute("UPDATE fs_supervisor SET archived=NULL,ulb=CASE WHEN ulb='' THEN ? ELSE ulb END,phone=CASE WHEN phone='' THEN ? ELSE phone END,"
@@ -641,7 +646,7 @@ def checks(db, s):
     Rules still awaiting Signatory confirmation are used provisionally, and the result says so."""
     from collections import defaultdict
     import expense_policies as ep
-    by_line, eligible, over, flagged, provisional = {}, Decimal(0), Decimal(0), 0, False
+    by_line, eligible, over, provisional = {}, Decimal(0), Decimal(0), False
     units = defaultdict(lambda: [Decimal(0), None, []])
     company, shared = Decimal(0), 0
     food_days = {x["date"] for x in s["lines"] if "Fooding" in x["amounts"]}
@@ -657,7 +662,6 @@ def checks(db, s):
             results.append(dict(category="Payment", rule="Company QR", claimed=x["total"], eligible="0", over="0", explanation=[],
                                 issues=["Paid by company QR, so not payable to the supervisor."]))
             by_line[x["id"]] = results
-            flagged += 1
             continue
         for category, value in x["amounts"].items():
             code = ep.rule_for(category)
@@ -697,17 +701,21 @@ def checks(db, s):
             results.append(dict(category=category, rule=r["rule_label"], claimed=value, eligible=r["eligible"], over=fmt(diff) if diff > 0 else "0",
                                 explanation=r["explanation"], issues=issues))
         by_line[x["id"]] = results
-        # A rate-limit flag is handled once the accountant has entered a cut for that amount; "QR preferred" is advice only.
-        cut_cats = set((d.get("cuts") or {}))
-        advice = _plain("QR payment is preferred for auto charges.")
-        flagged += 1 if any((Decimal(r_["over"]) > 0 and r_["category"] not in cut_cats) or [i for i in r_["issues"] if i != advice]
-                            for r_ in results) else 0
     for name, (qty, cap, ids) in units.items():
         if cap is not None and qty > Decimal(cap):
             for lid in ids:
                 for r_ in by_line[lid]:
                     if r_["category"] == "Room accessories":
                         r_["issues"].append(f"{fmt(qty)} × {name} on this sheet; the list allows {cap}.")
+    # Include sheet-wide quantity checks, which are known only after all lines have been read.
+    advice = _plain("QR payment is preferred for auto charges.")
+    flagged = 0
+    for line in s["lines"]:
+        cuts = (line.get("details") or {}).get("cuts") or {}
+        if any((Decimal(check["over"]) > 0 and check["category"] not in cuts)
+               or any(issue != advice for issue in check["issues"])
+               for check in by_line[line["id"]]):
+            flagged += 1
     return dict(lines=by_line, eligible_total=fmt(eligible), over_limit=fmt(over), flagged=flagged, provisional=provisional,
                 company_paid=fmt(company), payable_total=fmt(eligible), shared_trips=shared)
 
@@ -729,6 +737,7 @@ def listing(db, u, search="", pc="", supervisor=""):
     for x in out:
         x["overlaps"] = len(overlapping(db, x["supervisor"], x["period_start"], x["period_end"], exclude=x["id"]))
         lines = _lines(db, x["id"])
+        x["bills_awaited"] = sum(1 for line in lines if (line.get("details") or {}).get("bill_pending"))
         _, x["total"] = _totals(lines)
         c = checks(db, dict(supervisor=x["supervisor"], lines=lines))
         import supervisor_settlement
@@ -1077,6 +1086,24 @@ def _recorded_items(db, sheet_id):
     return out
 
 
+def _period_records(db, supervisor, period, target):
+    result = _recorded_items(db, target)
+    sources = rows(db, """SELECT DISTINCT s.id,s.version,s.status,
+        EXISTS(SELECT 1 FROM fs_payment WHERE sheet=s.id) payments,
+        EXISTS(SELECT 1 FROM fs_adjust WHERE sheet=s.id) adjustments,
+        EXISTS(SELECT 1 FROM fs_upload WHERE sheet=s.id AND status='Settled') finalized
+        FROM fs_expense_sheet s JOIN fs_expense_line l ON l.sheet=s.id
+        WHERE s.supervisor=? AND l.date BETWEEN ? AND ? AND s.id<>? ORDER BY s.id""",
+        (supervisor, *period, target or 0))
+    for source in sources:
+        for item in _recorded_items(db, source["id"]):
+            if period[0] <= item["date"] <= period[1]:
+                item.update(source=source["id"], version=source["version"], source_status=source["status"],
+                            protected=bool(source["status"] != "Draft" or source["payments"] or source["adjustments"] or source["finalized"]))
+                result.append(item)
+    return result
+
+
 def compare_items(recorded, uploaded, period):
     rows_, rec = [], list(recorded)
     up = list(uploaded)
@@ -1114,6 +1141,8 @@ def compare_items(recorded, uploaded, period):
     for i, x in enumerate(rows_, start=1):
         x["id"] = i
         x["decision"] = {"choice": "keep"} if x["kind"] == "Match" else {"choice": "exclude"} if x["kind"] == "Outside period" else None
+        if (x["recorded"] or {}).get("protected"):
+            x["decision"] = {"choice": "exclude"}
     return rows_
 
 
@@ -1160,7 +1189,7 @@ def upload_sheet(db, u, supervisor, period_start, period_end, file_name, raw):
     sheet_id = found["id"] if found else None
     if sheet_id:
         unlocked(_sheet_row(db, sheet_id))
-    rows_ = compare_items(_recorded_items(db, sheet_id), items, period)
+    rows_ = compare_items(_period_records(db, supervisor, period, sheet_id), items, period)
     uid = insert(db, "fs_upload", supervisor=sup["id"], period_start=period[0], period_end=period[1], sheet=sheet_id,
                  sheet_version=found["version"] if found else 0, file_name=clean(file_name, 200) or "supervisor-sheet.xlsx", digest=digest,
                  received=now(), uploader=u["id"], items=json.dumps(items), rows=json.dumps(rows_), status="Open")
@@ -1193,6 +1222,10 @@ def upload_detail(db, u, uid):
     x["undecided"] = sum(1 for r in x["rows"] if not r["decision"])
     current = find_sheet(db, u, x["supervisor"], x["period_start"], x["period_end"])
     x["stale"] = x["status"] == "Open" and ((current or {}).get("version", 0) != x["sheet_version"] or (current or {}).get("id") != x["sheet"])
+    if x["status"] == "Open" and not x["stale"]:
+        external = lambda items: {(r["line"], r["category"]): r for r in items if r.get("source")}
+        current = _period_records(db, x["supervisor"], (x["period_start"], x["period_end"]), x["sheet"])
+        x["stale"] = external(rec) != external(current)
     x["categories"] = CATEGORIES
     return x
 
@@ -1216,6 +1249,7 @@ def decide(db, u, uid, p):
     for key, d in (p.get("decisions") or {}).items():
         r = by_id.get(int(key))
         require(r, "A comparison row could not be found. Reload and try again.")
+        require(not (r["recorded"] or {}).get("protected"), "This expense is accounted for on its original sheet.")
         if d is None or not d.get("choice"):
             r["decision"] = None if r["kind"] not in ("Match", "Outside period") else r["decision"]
             continue
@@ -1234,7 +1268,7 @@ def recompare(db, u, uid):
     x = _upload(db, uid)
     require(x["status"] == "Open", "This upload is already settled.")
     found = find_sheet(db, u, x["supervisor"], x["period_start"], x["period_end"])
-    rows_ = compare_items(_recorded_items(db, found["id"] if found else None), x["items"], (x["period_start"], x["period_end"]))
+    rows_ = compare_items(_period_records(db, x["supervisor"], (x["period_start"], x["period_end"]), (found or {}).get("id")), x["items"], (x["period_start"], x["period_end"]))
     db.execute("UPDATE fs_upload SET rows=?,sheet=?,sheet_version=? WHERE id=?",
                (json.dumps(rows_), found["id"] if found else None, found["version"] if found else 0, uid))
     audit(db, u["id"], "Compared supervisor sheet again", "fs_upload", uid, "Recorded expenses changed since upload")
@@ -1249,6 +1283,11 @@ def settle(db, u, uid, p):
     require(not x["stale"], "The recorded expenses changed after this sheet was uploaded. Compare again before settling.")
     require(not x["undecided"], f"Settle every row first: {x['undecided']} row{'s' if x['undecided'] > 1 else ''} still need a decision.")
     final = [f for f in (_final_item(r) for r in x["rows"]) if f]
+    if not final and not x["sheet"] and all((r["recorded"] or {}).get("protected") for r in x["rows"]) and x["rows"]:
+        db.execute("UPDATE fs_upload SET status='Settled',final=?,settled_by=?,settled_at=? WHERE id=?",
+                   (json.dumps(dict(lines=[], totals=x["final_totals"], total="0")), u["id"], now(), uid))
+        audit(db, u["id"], "Reconciled expenses already on other sheets", "fs_upload", uid, "No additional payable")
+        return dict(sheet=None, total="0")
     require(final, "The final sheet would have no expenses. Include at least one row.")
     groups = {}
     for f in final:
@@ -1266,6 +1305,25 @@ def settle(db, u, uid, p):
                 g["details"]["cut_reason"] = old["cut_reason"]
     lines = sorted(groups.values(), key=lambda g: g["date"])
     reason = clean(p.get("reason"), 500) or f"Final sheet from the supervisor's uploaded file {x['file_name']}"
+    transfers = {}
+    for row in x["rows"]:
+        item = row["recorded"] or {}
+        if item.get("source") and not item["protected"]:
+            transfers.setdefault(item["source"], set()).add(item["line"])
+    if transfers:
+        target = x["sheet"]
+        if not target:
+            sup = _supervisor(db, x["supervisor"])
+            target = insert(db, "fs_expense_sheet", supervisor=sup["id"], period_start=x["period_start"],
+                            period_end=x["period_end"], name=sup["name"], phone=sup["phone"], ulb=sup["ulb"],
+                            pc_name=sup["pc_name"], creator=u["id"], created=now(), modified=now())
+        for source, ids in transfers.items():
+            for lid in ids:
+                db.execute("UPDATE fs_expense_line SET sheet=? WHERE id=? AND sheet=?", (target, lid, source))
+                db.execute("UPDATE fs_bill SET sheet=? WHERE line=? AND sheet=?", (target, lid, source))
+            db.execute("UPDATE fs_expense_sheet SET version=version+1,modified=? WHERE id IN (?,?)", (now(), source, target))
+            _history(db, u, source, _sheet_row(db, source)["version"], "Bills reconciled on another sheet", dict(sheet=target, lines=sorted(ids)))
+        x["sheet"] = target
     if x["sheet"]:
         s = _sheet_row(db, x["sheet"])
         try:
@@ -1276,7 +1334,7 @@ def settle(db, u, uid, p):
         sheet_id = x["sheet"]
     else:
         sheet_id = add_bill(db, u, dict(supervisor=x["supervisor"], period_start=x["period_start"], period_end=x["period_end"],
-                                         bill=f"Upload #{uid}", lines=lines))["id"]
+                                         bill=f"Upload #{uid}", overlap="separate", lines=lines))["id"]
     s = _sheet_row(db, sheet_id)
     summary = dict(upload=uid, file=x["file_name"], counts=x["counts"],
                    settled=[dict(kind=r["kind"], date=r["date"], category=r["category"], recorded=(r["recorded"] or {}).get("amount"),

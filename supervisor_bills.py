@@ -159,6 +159,9 @@ def add_to_sheet(db, u, bid, p):
     body = dict(supervisor=b["supervisor"], period_start=when, period_end=when, lines=[line], bill=f"Photo {b['id']}")
     if p.get("into_sheet"):
         body["into_sheet"] = int(p["into_sheet"])
+    else:
+        # The bill form's other destination is a separate draft for the receipt date.
+        body["overlap"] = "separate"
     out = se.add_bill(db, u, body)
     line_id = db.execute("SELECT max(id) FROM fs_expense_line WHERE sheet=?", (out["id"],)).fetchone()[0]
     db.execute("UPDATE fs_bill SET status='Added', sheet=?, line=?, done_by=?, done_at=? WHERE id=?", (out["id"], line_id, u["id"], now(), bid))

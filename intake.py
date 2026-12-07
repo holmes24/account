@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import zipfile
@@ -178,7 +179,7 @@ def parse_sheets(raw,ext):
                 candidates.append(dict(kind="Expenses",description=val("description"),category=val("category"),date=val("date"),amount=val("amount"),locator=loc))
     return "\n".join(preview)[:180000],candidates[:4000],"Spreadsheet cells"
 
-def ocr(im):
+def tesseract_text(im):
     binary=os.environ.get("TESSERACT_CMD") or shutil.which("tesseract") or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     require(Path(binary).is_file(),"OCR engine unavailable. Install Tesseract or set TESSERACT_CMD.")
     with tempfile.TemporaryDirectory() as d:
@@ -190,9 +191,66 @@ def ocr(im):
         require(proc.returncode==0,"OCR could not read this image.")
         return proc.stdout.decode("utf8","replace")
 
+def read_scan(im):
+    root = Path(__file__).resolve().parent
+    interpreter = root / ".venv-ocr" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    engine = os.getenv("FIELDLEDGER_OCR_ENGINE", "auto").lower()
+    require(engine in {"auto", "paddle", "tesseract"}, "Unknown OCR engine setting.")
+    fallback = ""
+    if engine == "paddle" or (engine == "auto" and interpreter.is_file()):
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                image = ImageOps.exif_transpose(im).convert("RGB")
+                image.thumbnail((3200, 3200))
+                scan = Path(directory) / "scan.png"
+                output = Path(directory) / "result.json"
+                image.save(scan)
+                subprocess.run([str(interpreter), str(root / "paddle_reader.py"), str(scan), str(output)],
+                               timeout=120, check=True, capture_output=True)
+                blocks = json.loads(output.read_text(encoding="utf-8"))
+            if not blocks:
+                raise ValueError("No readable text.")
+            # Place words from the same baseline together so amount labels retain their values.
+            lines = []
+            for block in sorted(blocks, key=lambda b: sum(b["box"][1::2])):
+                left, top, right, bottom = block["box"]
+                center = (top + bottom) / 2
+                if not lines or abs(center - lines[-1][0]) > max(3, (bottom - top) * .5):
+                    lines.append((center, []))
+                lines[-1][1].append((left, block["text"]))
+            text = "\n".join(" ".join(word for _, word in sorted(words)) for _, words in lines)
+            uncertain = []
+            for block in blocks:
+                if block["confidence"] < .80:
+                    x1, y1, x2, y2 = block["box"]
+                    uncertain.append(dict(text=block["text"], bounds=[
+                        x1/image.width, y1/image.height, x2/image.width, y2/image.height]))
+            return text, "PaddleOCR", uncertain, ""
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if engine == "paddle":
+                raise ValueError("PaddleOCR could not read the scan. Check the OCR environment and models.") from error
+            fallback = "PaddleOCR was unavailable or returned no text. Tesseract was used."
+    return tesseract_text(im), "Tesseract", [], fallback
+
+
+def ocr(im):
+    return read_scan(im)[0]
+
+
 def extract(path,name):
     raw=path.read_bytes(); ext=Path(name).suffix.lower()
     candidates=[]
+    uncertain = []
+    engines = set()
+    notices = set()
+    def scan(image, page):
+        content, engine, words, notice = read_scan(image)
+        engines.add(engine)
+        if notice:
+            notices.add(notice)
+        uncertain.extend(dict(page=page, **word) for word in words[:100])
+        return content
+
     if ext in {".xls",".xlsx",".csv"}:
         text,candidates,method=parse_sheets(raw,ext)
     elif ext==".pdf":
@@ -203,7 +261,7 @@ def extract(path,name):
             if len(content.strip())<16:
                 import pypdfium2 as pdfium
                 with pdfium.PdfDocument(raw) as render:
-                    content=ocr(render[i].render(scale=1.6).to_pil()); used_ocr=True
+                    content=scan(render[i].render(scale=1.6).to_pil(), i+1); used_ocr=True
             texts.append(f"Page {i+1}\n"+content)
         text="\n".join(texts); method="PDF and OCR" if used_ocr else "PDF text"
     elif ext==".docx":
@@ -214,7 +272,7 @@ def extract(path,name):
     elif ext==".txt":
         text=raw.decode("utf-8-sig","replace"); method="Message text"
     else:
-        with Image.open(io.BytesIO(raw)) as im: text=ocr(im)
+        with Image.open(io.BytesIO(raw)) as im: text=scan(im, 1)
         method="Local OCR"
     kind=classify(text[:8000]+" "+name)
     if not candidates and ext not in {".xlsx",".xls",".csv",".docx"}:
@@ -223,6 +281,11 @@ def extract(path,name):
             if hit and looks_amount(hit[1].replace(",","")):
                 candidates.append(dict(kind=kind,description=line.strip(),amount=hit[1].replace(",",""),locator=f"Text line {i}"))
     result=dict(kind=kind,text=text[:180000],candidates=candidates,method=method)
+    if engines:
+        result["method"] += " · " + ", ".join(sorted(engines))
+        result["uncertain"] = uncertain[:250]
+    if notices:
+        result["notice"] = " ".join(sorted(notices))
     model=os.environ.get("FIELDLEDGER_OLLAMA_MODEL")
     if model and not candidates and text.strip():
         try:
@@ -239,11 +302,28 @@ def extract(path,name):
             result["notice"]="Local model unavailable. Review the extracted source text."
     return result
 
+def _queue_transaction(stop, operation):
+    while not stop.is_set():
+        try:
+            with transaction() as db:
+                return operation(db)
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            stop.wait(1)
+
+
+def _claim_document(db):
+    task = db.execute("SELECT * FROM document WHERE status='Queued' ORDER BY id LIMIT 1").fetchone()
+    if task:
+        db.execute("UPDATE document SET status='Reading' WHERE id=?", (task["id"],))
+    return task
+
+
 def work(stop):
     while not stop.is_set():
-        with transaction() as db:
-            task=db.execute("SELECT * FROM document WHERE status='Queued' ORDER BY id LIMIT 1").fetchone()
-            if task: db.execute("UPDATE document SET status='Reading' WHERE id=?",(task["id"],))
+        task = _queue_transaction(stop, _claim_document)
         if not task:
             stop.wait(1); continue
         try:
@@ -251,6 +331,7 @@ def work(stop):
             status="Ready for review"; error=""
         except Exception as e:
             status="Needs attention"; error=str(e)[:350] or type(e).__name__; out={}
-        with transaction() as db:
-            db.execute("UPDATE document SET status=?,result=?,error=? WHERE id=?",(status,json.dumps(out,ensure_ascii=False),error,task["id"]))
+        result = (status, json.dumps(out, ensure_ascii=False), error, task["id"])
+        _queue_transaction(stop, lambda db: db.execute(
+            "UPDATE document SET status=?,result=?,error=? WHERE id=?", result))
 

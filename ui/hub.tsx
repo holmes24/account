@@ -1,4 +1,6 @@
-import React from 'react';
+import React,{useState} from 'react';
+import {Modal} from './lib';
+import {PayPanel} from './supervisor-pay';
 import {ChevronRight} from 'lucide-react';
 import {DataTable,useLoad,Section,Note,inr,ddmmyyyy} from './workbench';
 import {AdvancesSection} from './supervisor-settlement';
@@ -10,8 +12,8 @@ const WAITING:any={Submitted:'Sent, waiting for approval','Coordinator confirmed
 export function useWork(on=true,deps:any[]=[]){
  const [wc]=useLoad<any[]>(on?'wage-comparisons?status=':null,deps);
  const [wp]=useLoad<any>(on?'wage-payments/status':null,deps);
- const [fs]=useLoad<any>(on?'supervisor-expenses':null,deps);
- return {wc:wc||[],wp:wp||{},fs:fs?.items||[],ready:!!(wc&&fs)};
+ const [fs,,reloadSupervisors]=useLoad<any>(on?'supervisor-expenses':null,deps);
+ return {reloadSupervisors,wc:wc||[],wp:wp||{},fs:fs?.items||[],ready:!!(wc&&fs)};
 }
 
 /** Counts for the menu: sheets waiting for approval, and approved sheets not fully paid. */
@@ -36,17 +38,26 @@ export function ApprovalHub({go}:any){
  </Section>;
 }
 
-export function PaymentHub({go}:any){
- const {wc,wp,fs,ready}=useWork();
+function SupervisorPaymentDialog({id,user,close,onChanged}:any){
+ const [sheet,error,reload]=useLoad<any>('supervisor-expenses/'+id,[id]);
+ return <Modal title={sheet?'Supervisor payment · '+sheet.name:'Supervisor payment'} onClose={close} wide>
+  {sheet?<PayPanel s={sheet} id={id} user={user} canWrite={['Accounts','Signatory'].includes(user?.role)} changed={async()=>{await Promise.all([reload(),onChanged()])}}/>:<p className="pad">{error||'Loading expense sheet…'}</p>}
+ </Modal>;
+}
+
+export function PaymentHub({go,user}:any){
+ const [selected,select]=useState<number|null>(null);
+ const {wc,wp,fs,ready,reloadSupervisors}=useWork();
  if(!ready)return null;
  const wages=wc.filter(c=>c.status==='Approved').map(c=>{const p=wp[c.id]||{};const paid=Number(p.paid_amount||0);return {id:'w'+c.id,what:c.wage_type,who:c.ulb,period:period(c.period_from,c.period_to),approved:c.total,paid:String(paid),left:String(Math.max(Number(c.total)-paid,0)),state:p.state||'Unpaid',where:['Wages','Paid wages'],sort:c.period_from}});
- const sups=fs.filter((x:any)=>['Unpaid','Part paid','Paid'].includes(x.state)).map((x:any)=>({id:'f'+x.id,what:'Supervisor expenses',who:x.name+(x.ulb?' · '+x.ulb:''),period:period(x.period_start,x.period_end),approved:x.approved_amount||x.payable,paid:x.paid||'0',left:x.balance||'0',state:x.state,where:['Expenses','Pay supervisors'],sort:x.period_start}));
+ const sups=fs.filter((x:any)=>['Unpaid','Part paid','Paid'].includes(x.state)).map((x:any)=>({sheet:x.id,id:'f'+x.id,what:'Supervisor expenses',who:x.name+(x.ulb?' · '+x.ulb:''),period:period(x.period_start,x.period_end),approved:x.approved_amount||x.payable,paid:x.paid||'0',left:x.balance||'0',state:x.state,where:['Expenses','Pay supervisors'],sort:x.period_start}));
  const rows=[...wages,...sups];
  const tot=(k:string)=>String(rows.reduce((a:number,r:any)=>a+Number(r[k]||0),0));
- return <Section title="Wages and supervisor expenses: paid and still to pay" sub="Approved wage sheets and supervisor expense sheets. Payments are marked on their own pages (with the UTR); click a row to go there.">
+ return <Section title="Wages and supervisor expenses: paid and still to pay" sub="Approved wage sheets and supervisor expense sheets. Select a supervisor to record a payment or review their payment history.">
   <div className="kpis three"><div className="kpi"><small>Approved</small><b>{inr(tot('approved'))}</b></div><div className="kpi"><small>Paid</small><b>{inr(tot('paid'))}</b></div><div className="kpi"><small>Still to pay</small><b>{inr(tot('left'))}</b></div></div>
-  <DataTable search={false} rows={rows} onRow={(r:any)=>go(...r.where)} initialSort="sort" cols={[{key:'what',label:'What'},{key:'who',label:'ULB / supervisor'},{key:'period',label:'Period'},{key:'approved',label:'Approved',money:true},{key:'paid',label:'Paid',money:true},{key:'left',label:'Still to pay',money:true},{key:'state',label:'Payment'},{key:'go',label:'',render:(r:any)=><span className="linklike">Open <ChevronRight size={13}/></span>}]}
+  <DataTable search={false} rows={rows} onRow={(r:any)=>r.sheet?select(r.sheet):go(...r.where)} initialSort="sort" cols={[{key:'what',label:'What'},{key:'who',label:'ULB / supervisor'},{key:'period',label:'Period'},{key:'approved',label:'Approved',money:true},{key:'paid',label:'Paid',money:true},{key:'left',label:'Still to pay',money:true},{key:'state',label:'Payment'},{key:'go',label:'',render:(r:any)=><span className="linklike">Open <ChevronRight size={13}/></span>}]}
    empty="No approved wage sheets or supervisor expense sheets yet."/>
+  {selected&&<SupervisorPaymentDialog key={selected} id={selected} user={user} close={()=>select(null)} onChanged={reloadSupervisors}/>}
  </Section>;
 }
 

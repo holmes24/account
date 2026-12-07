@@ -1366,6 +1366,11 @@ class SupervisorExpenses(Base):
         png = io.BytesIO(); Image.new("RGB", (60, 40), "white").save(png, "PNG")
         up = lambda name: self.ok(self.acct.post("/api/supervisor-expenses/bills", data=dict(supervisor=str(sup)), files=dict(file=(name, png.getvalue(), "image/png"))))
         first = up("ticket.png")
+        monthly = self.ok(self.acct.post("/api/supervisor-expenses", json=dict(supervisor=sup,
+            period_start="2026-10-01", period_end="2026-10-31",
+            lines=[dict(date="2026-10-01",description="Copies",amounts={"Xerox":"10"})])))["id"]
+        self.ok(self.acct.post(f"/api/supervisor-expenses/{monthly}/action",json=dict(action="Submit")))
+        self.ok(self.sig.post(f"/api/supervisor-expenses/{monthly}/action",json=dict(action="Approve")))
         self.assertTrue(up("ticket-again.png")["duplicate"], "The same photo twice is not added twice")
         self.assertEqual(self.acct.post("/api/supervisor-expenses/bills", data=dict(supervisor=str(sup)), files=dict(file=("notes.txt", b"x", "text/plain"))).status_code, 400)
         items = self.ok(self.acct.get(f"/api/supervisor-expenses/bills?supervisor={sup}"))["items"]
@@ -1374,6 +1379,8 @@ class SupervisorExpenses(Base):
         self.assertEqual(self.acct.post(f"/api/supervisor-expenses/bills/{first['id']}/add", json=dict(date="2026-10-29", category="", amount="30")).status_code, 400, "Category needed")
         out = self.ok(self.acct.post(f"/api/supervisor-expenses/bills/{first['id']}/add", json=dict(date="2026-10-29", category="Travelling", amount="30", description="Pendhar to Belapur")))
         s = self.ok(self.acct.get(f"/api/supervisor-expenses/{out['id']}"))
+        self.assertNotEqual(out["id"], monthly)
+        self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{monthly}"))["pay"]["approved_amount"], "10")
         self.assertEqual((s["total"], s["lines"][0]["amounts"], s["lines"][0]["note"]), ("30", {"Travelling": "30"}, "Bill photo: ticket.png"))
         self.assertEqual(self.acct.post(f"/api/supervisor-expenses/bills/{first['id']}/add", json=dict(date="2026-10-29", category="Travelling", amount="30")).status_code, 400, "Added only once")
         self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/bills/drafts?supervisor={sup}"))["items"][0]["id"], out["id"])
@@ -1542,6 +1549,30 @@ class SupervisorExpenses(Base):
         for r in rows:
             ws.append(r)
         buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+
+    def test_irregular_receipts_across_drafts(self):
+        sid = self.ok(self.acct.post("/api/supervisor-expenses/supervisors", json=dict(name="Late sender", pc_name="PC")))["id"]
+        def receipt(date, value):
+            return self.ok(self.acct.post("/api/supervisor-expenses", json=dict(supervisor=sid, period_start=date,
+                period_end=date, lines=[dict(date=date, description="Auto", amounts={"Auto":value})])))["id"]
+        first = receipt("2026-12-03", "80")
+        raw = self._xlsx([["Date","Particulars","Auto"],["03/12/2026","Auto",80],["05/12/2026","Auto",30]])
+        url = "/api/supervisor-expenses/uploads"
+        uid = self.ok(self.acct.post(url, data=dict(supervisor=sid, period_start="2026-12-01",period_end="2026-12-15"),
+            files={"file":("sheet.xlsx",raw,XLSX)}))["id"]
+        url += f"/{uid}"
+        second = receipt("2026-12-05","30")
+        self.assertTrue(self.ok(self.acct.get(url))["stale"])
+        self.assertEqual(self.ok(self.acct.post(url+"/recompare",json={}))["counts"]["Match"],2)
+        result = self.ok(self.acct.post(url+"/settle",json={}))
+        self.assertEqual(result["total"],"110")
+        for source in (first, second):
+            self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{source}"))["total"],"0")
+        uid = self.ok(self.acct.post("/api/supervisor-expenses/uploads", data=dict(supervisor=sid, period_start="2026-12-01",period_end="2026-12-20"),
+            files={"file":("again.xlsx",raw,XLSX)}))["id"]
+        later = self.ok(self.acct.get(f"/api/supervisor-expenses/uploads/{uid}"))
+        self.assertEqual(later["final_total"], "0")
+        self.assertTrue(all(row["recorded"]["protected"] for row in later["rows"]))
 
     def test_uploaded_sheet_is_compared_and_settled(self):
         sid = self.ok(self.acct.post("/api/supervisor-expenses/supervisors", json=dict(name="Upload Sup", pc_name="PC Upload")))["id"]

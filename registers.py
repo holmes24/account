@@ -122,20 +122,24 @@ def dashboard(db, u, start="", end="", ulb=""):
     pending_amount = lambda cs: fmt(sum((Decimal(balances(db, c["id"])["gross"]) for c in cs), Decimal(0)))
     approved = [c for c in by_stage.get("Approved", []) if c["kind"] != "Advances"]
     approved_payable = fmt(sum((Decimal(balances(db, c["id"])["payable"]) for c in approved), Decimal(0)))
-    pay = [p for p in rows(db, "SELECT p.*,e.ulb FROM payment p JOIN person e ON e.id=p.person WHERE p.type!='Employee paid'") if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
+    pay = [p for p in rows(db, "SELECT p.amount,p.date,e.ulb,'Payment register' AS source FROM payment p JOIN person e ON e.id=p.person WHERE p.type!='Employee paid'") if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
     # Wage payees and field supervisor sheets are paid outside the claim register; count them too
     # so the overview matches what the Wages and Expenses pages show as paid.
     def _tbl(name):
         return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
     extra_pay = []
     if _tbl("wage_payment"):
-        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,c.ulb FROM wage_payment w JOIN wage_comparison c ON c.id=w.comparison WHERE w.reversed IS NULL")
+        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,c.ulb,'Wage sheets' AS source FROM wage_payment w JOIN wage_comparison c ON c.id=w.comparison WHERE w.reversed IS NULL")
                       if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
     if _tbl("fs_payment"):
-        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,e.ulb FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet WHERE w.reversed IS NULL")
+        extra_pay += [p for p in rows(db, "SELECT w.amount,w.paid_on date,e.ulb,'Supervisor expense sheets' AS source FROM fs_payment w JOIN fs_expense_sheet e ON e.id=w.sheet WHERE w.reversed IS NULL")
                       if (not ulb or p["ulb"] == ulb) and _in(p["date"], start, end)]
     pay = pay + extra_pay
-    paid_total = fmt(sum((Decimal(p["amount"]) for p in pay), Decimal(0)))
+    source_totals = {}
+    for payment in pay:
+        source = payment["source"]
+        source_totals[source] = source_totals.get(source, Decimal(0)) + Decimal(payment["amount"])
+    paid_total = fmt(sum(source_totals.values(), Decimal(0)))
     extra_payable = Decimal(0)
     fs_waiting = 0
     if _tbl("wage_payment"):
@@ -166,7 +170,7 @@ def dashboard(db, u, start="", end="", ulb=""):
     pending_sign = (sum(1 for c in comparisons if (c["status"] == "Coordinator confirmed") or (c["status"] == "Submitted" and not c["pcs"]))
                     + sum(1 for r in rosters if r["status"] == "Coordinator confirmed") + len(by_stage.get("Verified", []))
                     + db.execute("SELECT count(*) FROM deduction WHERE status='Proposed'").fetchone()[0] + fs_waiting)
-    sync_failures = db.execute("SELECT count(*) FROM scanify_job WHERE status IN ('Failed','Partially failed') AND id>(SELECT coalesce(max(id),0) FROM scanify_job WHERE status='Succeeded' AND kind=scanify_job.kind)").fetchone()[0]
+    sync_failures = db.execute("SELECT count(*) FROM scanify_job AS job WHERE status IN ('Failed','Partially failed') AND id>(SELECT coalesce(max(id),0) FROM scanify_job WHERE status='Succeeded' AND kind=job.kind)").fetchone()[0]
     week = {}
     for p in pay:
         d = date.fromisoformat(p["date"])
@@ -198,6 +202,7 @@ def dashboard(db, u, start="", end="", ulb=""):
             dict(key="unallocated", label="Payments not matched to a claim", value=len(unallocated), amount=fmt(sum((Decimal(p["unallocated"]) for p in unallocated), Decimal(0))), kind="count"),
             dict(key="sync_failures", label="Scanify fetches that failed", value=sync_failures, kind="count"),
         ],
+        payment_sources=[dict(label=k, amount=fmt(v)) for k, v in sorted(source_totals.items())],
         weekly_payments=[dict(week=k, amount=fmt(v)) for k, v in sorted(week.items())[-8:]],
         exceptions=exceptions[:30], recent=recent,
         note="Each box is a separate figure: waiting, approved and paid amounts are never added together. Click a box to open that work.")

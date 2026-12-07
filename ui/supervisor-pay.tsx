@@ -64,6 +64,7 @@ export function PayPanel({s,id,user,canWrite,changed,compare}:any){
   </>}
   {p.status==='Rejected'&&<><Note kind="warn">Rejected: {p.status_note}</Note>{canWrite&&<Busy cls="soft" label="Return to draft" run={()=>act('Return','Why is this sheet being reopened?',true)}/>}</>}
   {approved&&<>
+   {canWrite&&Number(p.paid)===0&&<button className="soft" onClick={async()=>{try{await act('Return','Why is this approved sheet going back to draft? It will need approval again.',true)}catch(e:any){E(e.message)}}}>Return to draft</button>}
    <div className="fs-sum" style={{marginTop:6}}>
     <div><span>Approved</span><b>{inr(p.approved_amount)}</b><small>by {p.approved_by} on {ddmmyyyy(String(p.approved_at||'').slice(0,10))}{p.approve_note?' · '+p.approve_note:''}</small></div>
     <div><span>Paid</span><b>{Number(p.paid)>0?inr(p.paid):'—'}</b><small>{p.payments.filter((x:any)=>!x.reversed).length} payment(s)</small></div>

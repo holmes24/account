@@ -64,6 +64,19 @@ function Budget({c,saved}:any){
  <Busy label="Save allocation" run={async()=>{await api('expense-audit/'+c.id+'/budget',{version:c.version,allocated,reference});await saved()}}/></details>
 }
 
+function EvidenceReview({c,line}:any){
+ const pictures=c.evidence.filter(d=>/\.(png|jpe?g|webp)$/i.test(d.name));
+ const linked=line.audit_source||line.source||line.attachments?.[0];
+ const [selected,setSelected]=useState(()=>pictures.find(d=>d.id===linked)?.id||pictures[0]?.id);
+ const doc=pictures.find(d=>d.id===selected);
+ if(!doc)return null;
+ const path='/api/expense-audit/'+c.id+'/evidence/'+doc.id;
+ return <aside className="auditEvidence"><h3>Original evidence</h3>
+  <L label="View attached image"><select value={doc.id} onChange={e=>setSelected(Number(e.target.value))}>{pictures.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></L>
+  <a href={path}><img src={path} alt={'Expense evidence: '+doc.name}/></a><a href={path} download>Download original</a>
+ </aside>;
+}
+
 function LineReview({c,line,editable,saved}:any){
  const [decision,choose]=useState(line.review?.decision||'Accepted'),[note,setNote]=useState(line.review?.note||'');
  const deductions=line.deductions.filter(d=>['Approved','Proposed'].includes(d.status));
@@ -73,6 +86,7 @@ function LineReview({c,line,editable,saved}:any){
  const path='expense-audit/'+c.id+'/lines/'+line.id;
  const body={version:c.version,decision,note,source,verified_km:km,passing};
  return <Section title={line.category+' · '+inr(line.gross)} sub={[ddmmyyyy(line.date),line.description,line.locator].filter(Boolean).join(' · ')}>
+  <div className="auditReviewLayout"><EvidenceReview c={c} line={line}/><div>
   <dl className="sheetFacts">{Object.entries(line.fields||{}).map(([k,v])=><div key={k}><dt>{k.replaceAll('_',' ')}</dt><dd>{String(v)}</dd></div>)}</dl>
   {line.attachments.map(id=>{const d=c.evidence.find(x=>x.id===id);return d&&<p key={id}><a href={'/api/expense-audit/'+c.id+'/evidence/'+id}>{d.name}</a></p>})}
   {line.review&&<p>{line.review.decision} · {line.review.reviewer} · {line.review.note}</p>}
@@ -85,6 +99,6 @@ function LineReview({c,line,editable,saved}:any){
    <L label="Supporting document"><select value={source} onChange={e=>setSource(e.target.value)}><option value="">Select evidence</option>{c.evidence.map(d=><option value={d.id} key={d.id}>{d.name}</option>)}</select></L>
    <L label="Evidence checked and reason" wide><textarea value={note} onChange={e=>setNote(e.target.value)} placeholder="Bill number, route or call reference, and what you confirmed"/></L></div>
    {check?.eligible!=null&&decision==='Accepted'&&<button className="soft" onClick={()=>setPassing(check.eligible)}>Use policy allowance</button>}
-   <Busy label="Save line review" run={async()=>{await api(path,body);await saved()}}/></>}
+   <Busy label="Save line review" run={async()=>{await api(path,body);await saved()}}/></>}</div></div>
  </Section>
 }
