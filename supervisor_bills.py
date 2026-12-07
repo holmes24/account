@@ -169,9 +169,19 @@ def upload(db, u, supervisor, name, raw):
     require(ext in IMAGES, "Upload a photo (JPG, PNG, WEBP) or a PDF of the bill.")
     require(0 < len(raw) <= MAX_BYTES, "Each photo must be under 15 MB.")
     digest = hashlib.sha256(raw).hexdigest()
-    same = db.execute("SELECT id FROM fs_bill WHERE supervisor=? AND digest=?", (sup["id"], digest)).fetchone()
+    same = db.execute("SELECT b.id,b.status,b.line,e.period_start,e.period_end,l.date line_date,l.description line_desc FROM fs_bill b "
+                      "LEFT JOIN fs_expense_sheet e ON e.id=b.sheet LEFT JOIN fs_expense_line l ON l.id=b.line "
+                      "WHERE b.supervisor=? AND b.digest=?", (sup["id"], digest)).fetchone()
     if same:
-        return dict(id=same["id"], duplicate=True)
+        # Say where the earlier copy is, so the accountant is not left wondering why nothing new appeared.
+        if same["status"] == "Added" and same["period_start"]:
+            where = (f"already added to the sheet {se._ddmm(same['period_start'])} to {se._ddmm(same['period_end'])}"
+                     + (f", line {se._ddmm(same['line_date'])} {same['line_desc'] or ''}".rstrip() if same["line_date"] else ""))
+        elif same["status"] == "Not added":
+            where = "already uploaded and marked not added (use Show all to put it back)"
+        else:
+            where = "already uploaded and waiting below to be checked"
+        return dict(id=same["id"], duplicate=True, where=f"“{name}” is {where}.")
     target = DATA / "files" / digest
     if not target.exists():
         tmp = target.with_suffix(".tmp"); tmp.write_bytes(raw); tmp.replace(target)
