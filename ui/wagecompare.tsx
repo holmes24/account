@@ -118,11 +118,11 @@ function FeRateSheet({snap,existing,done,header}:any){
   const workers=snap.records.filter(r=>r.worker_type==='FE');
   const rate=r=>rates[r.qr_emp_id]??existing?.lines.find(l=>l.qr_emp_id===r.qr_emp_id)?.payees[0]?.rate??'';
   return <Section title="FE wages from Scanify"><DataTable rows={workers} empty="No worker names end in FE in this snapshot." cols={[
-   {key:'emp_name',label:'Worker'},{key:'engagement',label:'Hiring type'},
+   {key:'emp_name',label:'Worker'},
    ...CATS.map(c=>({key:c,label:c.toUpperCase(),render:r=>r.categories[c.toUpperCase()]?.value??'Missing'})),
    {key:'rate',label:'Rate per plate (₹)',render:r=><input aria-label={'Rate for '+r.emp_name} inputMode="decimal" value={rate(r)} onChange={e=>update({...rates,[r.qr_emp_id]:e.target.value})}/>}
   ]}/><Busy label="Save FE wage sheet" disabled={!workers.some(r=>rate(r)!=='')} run={async()=>{
-   const lines=workers.filter(r=>rate(r)!=='').map(r=>({label:r.emp_name+' · '+r.qr_emp_id,qr_emp_id:r.qr_emp_id,role:r.engagement,basis:'Per plate',payees:[{name:r.emp_name,rate:rate(r)}]}));
+   const lines=workers.filter(r=>rate(r)!=='').map(r=>({label:r.emp_name+' · '+r.qr_emp_id,qr_emp_id:r.qr_emp_id,role:'FE',basis:'Per plate',payees:[{name:r.emp_name,rate:rate(r)}]}));
    const result=await api('wage-comparisons'+(existing?'/'+existing.id:''),{...header,lines,field_doc:null,accounts_doc:null,version:existing?.version});done(existing?.id||result.id);
   }}/></Section>;
  }
@@ -134,7 +134,7 @@ function FeRateSheet({snap,existing,done,header}:any){
  };
  const change=(r,patch)=>update({...rates,[key(r)]:{...value(r),...patch}});
  return <Section title="FE wages from Scanify" actions={<a className="soft" href={'/api/scanify/snapshots/'+snap.id+'/xlsx'}>Download FE work sheet</a>}>
- <DataTable rows={records} cols={[{key:'emp_code',label:'Employee code'},{key:'emp_name',label:'Worker'},{key:'engagement',label:'Hiring type'},{key:'days',label:'Dates with records'},{key:'total',label:'Scanify Total'},{key:'issues',label:'Flagged rows'},
+ <DataTable rows={records} cols={[{key:'emp_code',label:'Employee code'},{key:'emp_name',label:'Worker'},{key:'days',label:'Dates with records'},{key:'total',label:'Scanify Total'},{key:'issues',label:'Flagged rows'},
  {key:'basis',label:'Pay basis',render:r=><select aria-label="FE pay basis" value={value(r).basis} onChange={e=>change(r,{basis:e.target.value})}><option value="">Choose basis</option><option>Per day</option><option>Per FE unit</option></select>},
  {key:'rate',label:'Rate (₹)',render:r=><input aria-label="FE rate" inputMode="decimal" value={value(r).rate} onChange={e=>change(r,{rate:e.target.value})}/>} ]}/>
  <Busy label="Save FE wage sheet" disabled={!records.length} run={async()=>{

@@ -85,7 +85,7 @@ export function SnapshotView({id,useForComparison}:any){
 }
 
 function workerColumns(app:string,reload:()=>void){
- return [{key:'worker_type',label:'Worker type'},{key:'engagement',label:'Hiring type',render:r=><HiringType row={r} app={app} reload={reload}/>}];
+ return [{key:'worker_type',label:'Worker type'},{key:'engagement',label:'Hiring type',render:r=>r.worker_type==='FE'?'—':<HiringType row={r} app={app} reload={reload}/>}];
 }
 
 function HiringType({row,app,reload}:any){

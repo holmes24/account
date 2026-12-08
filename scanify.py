@@ -955,6 +955,9 @@ def classify_workers(db, app_id, records, name_field, id_field):
     for record in records:
         record["worker_type"] = worker_type(record[name_field])
         record["employee_key"] = ("fe:" if id_field == "emp_code" else "qr:") + str(record[id_field])
+        if record["worker_type"] == "FE":
+            record["engagement"] = None
+            continue
         record["engagement"] = "Other than contractor" if record["employee_key"] in exceptions else "Contractor"
 
 
@@ -963,6 +966,18 @@ def set_engagement(db, u, app_id, employee_key, engagement):
     finance(u)
     require(engagement in ("Contractor", "Other than contractor"), "Choose a hiring type.")
     require(db.execute("SELECT 1 FROM scanify_ulb WHERE app_id=?", (app_id,)).fetchone(), "Select a Scanify ULB.")
+    prefix, _, worker_id = employee_key.partition(":")
+    if prefix == "qr":
+        worker = db.execute("SELECT name FROM scanify_employee WHERE app_id=? AND qr_emp_id=?", (app_id, worker_id)).fetchone()
+        if not worker:
+            worker = db.execute("""SELECT r.emp_name FROM scanify_property_count r JOIN scanify_snapshot s ON s.id=r.snapshot
+                                   WHERE s.app_id=? AND r.qr_emp_id=? ORDER BY s.id DESC LIMIT 1""", (app_id, worker_id)).fetchone()
+    elif prefix == "fe":
+        worker = db.execute("""SELECT r.emp_name FROM scanify_fe_work r JOIN scanify_snapshot s ON s.id=r.snapshot
+                               WHERE s.app_id=? AND r.emp_code=? ORDER BY s.id DESC LIMIT 1""", (app_id, worker_id)).fetchone()
+    else:
+        worker = None
+    require(worker and worker_type(worker[0]) == "Regular", "Hiring type applies only to regular workers.")
     if engagement == "Contractor":
         db.execute("DELETE FROM scanify_non_contractor WHERE app_id=? AND employee_key=?", (app_id, employee_key))
     else:

@@ -147,6 +147,8 @@ def compute(db, p, *, historical=False):
             code = item.get("book_ref")
             require(code in fe and code not in seen_ids, "Choose each matched FE employee once.")
             seen_ids.add(code)
+            if not historical:
+                role = "FE"
             evidence = fe[code]
             require(basis in {"Per day","Per FE unit"}, "Select the FE pay basis.")
             if evidence["issues"]:
@@ -184,7 +186,7 @@ def compute(db, p, *, historical=False):
                 scanify_name = record["emp_name"]
                 if not historical:
                     scanify.classify_workers(db, app_id, [record], "emp_name", "qr_emp_id")
-                    role = record["engagement"]
+                    role = "FE" if fe_plates else record["engagement"]
                 if record["issues"]:
                     issues.append("Scanify row needs review: " + "; ".join(record["issues"]))
                 mapped = scanify.map_counts(record, mapping)
