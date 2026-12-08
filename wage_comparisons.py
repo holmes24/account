@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS wage_comparison(
 CREATE INDEX IF NOT EXISTS ix_wage_comparison_period ON wage_comparison(ulb,period_from,status);
 CREATE TABLE IF NOT EXISTS wage_comparison_line(
  id INTEGER PRIMARY KEY, comparison INTEGER NOT NULL REFERENCES wage_comparison, position INTEGER NOT NULL,
- label TEXT NOT NULL, role TEXT NOT NULL, basis TEXT NOT NULL, qr_emp_id INTEGER, scanify_name TEXT NOT NULL DEFAULT '',
+ label TEXT NOT NULL, role TEXT NOT NULL, basis TEXT NOT NULL, team_rate TEXT, qr_emp_id INTEGER, scanify_name TEXT NOT NULL DEFAULT '',
  actual_staff TEXT NOT NULL DEFAULT '', identity TEXT NOT NULL DEFAULT '[]', book_ref TEXT NOT NULL DEFAULT '',
  field_h INTEGER, field_s INTEGER, field_l INTEGER, field_d INTEGER, field_m INTEGER,
  acct_h INTEGER, acct_s INTEGER, acct_l INTEGER, acct_d INTEGER, acct_m INTEGER, acct_status TEXT NOT NULL,
@@ -107,8 +107,12 @@ def compute(db, p, *, historical=False):
         else:
             require(historical or meta["kind"] == "property_counts", "Use Property counts for new wage sheets.")
             snap, records, mapping = _snapshot_records(db, int(snapshot), app_id, start, end)
-            fe_plates = wage_type == "FE wages" and not historical
-            legacy_fe = wage_type == "FE wages" and historical
+            # FE wages from Property counts are still plate based when a saved
+            # draft is revalidated for submission. `historical` only relaxes
+            # identity/classification checks; it must not switch this snapshot
+            # into the old FE-work summary path.
+            fe_plates = wage_type == "FE wages"
+            legacy_fe = False
             if fe_plates:
                 require(not p.get("field_doc") and not p.get("accounts_doc"), "FE wages use Scanify counts only.")
         source = "Scanify snapshot"
@@ -133,6 +137,10 @@ def compute(db, p, *, historical=False):
         require(role in ROLES, f"Row {pos}: choose a valid worker type.")
         basis = clean(item.get("basis")) or "Per plate"
         require(basis in BASES, f"Row {pos}: choose per plate, per day or fixed amount.")
+        team_rate = None
+        if item.get("team_rate") is not None:
+            require(fe_plates, "A team rate requires FE property counts.")
+            team_rate = amount(item["team_rate"], positive=True)
         issues = []
         key = norm(label)
         require(key not in seen_labels, f"Row {pos}: {label} appears twice. Combine the rows or use distinct team names.")
@@ -195,7 +203,8 @@ def compute(db, p, *, historical=False):
                     status[c] = mapped[c.upper()]["status"]
             if fe_plates:
                 require(basis == "Per plate", "Use a per-plate rate for Scanify property counts.")
-                require(len(item.get("payees") or []) == 1 and norm(item["payees"][0].get("name")) == norm(scanify_name), "Use the Scanify worker name for FE wages.")
+                if team_rate is None:
+                    require(len(item.get("payees") or []) == 1 and norm(item["payees"][0].get("name")) == norm(scanify_name), "Use the Scanify worker name for FE wages.")
                 field = dict.fromkeys(CATS)
             if field["m"]:
                 issues.append("Assign supervisor master plates to house, street or liquid before comparing. Enter zero in the separate M column once allocated.")
@@ -251,20 +260,26 @@ def compute(db, p, *, historical=False):
         payees = []
         line_total = Decimal(0)
         for ppos, payee in enumerate(payees_in, 1):
-            rate = amount(payee.get("rate"), positive=True)
-            if basis == "Per plate":
-                units = Decimal(accepted_total) if accepted_total is not None else Decimal(0)
-                unrounded = units * rate
-                explanation.append(f"{clean(payee.get('name'))}: {units} plates x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
-            elif basis in {"Per day","Per FE unit"}:
-                require(days is not None or historical, "FE units require an FE snapshot.")
-                units = days
-                unrounded = units * rate
-                explanation.append(f"{clean(payee.get('name'))}: {fmt(units)} ({basis}) x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
+            if team_rate is not None:
+                rate = amount(payee.get("share"))
+                require(rate == rupee(rate), "Enter each FE wage share in whole rupees.")
+                units, unrounded = Decimal(1), rate
+                explanation.append(f"{payee['name']}: assigned Rs.{fmt(rate)} of the team wage.")
             else:
-                units = Decimal(1)
-                unrounded = rate
-                explanation.append(f"{clean(payee.get('name'))}: approved fixed amount Rs.{fmt(rate)}")
+                rate = amount(payee.get("rate"), positive=True)
+                if basis == "Per plate":
+                    units = Decimal(accepted_total) if accepted_total is not None else Decimal(0)
+                    unrounded = units * rate
+                    explanation.append(f"{clean(payee.get('name'))}: {units} plates x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
+                elif basis in {"Per day","Per FE unit"}:
+                    require(days is not None or historical, "FE units require an FE snapshot.")
+                    units = days
+                    unrounded = units * rate
+                    explanation.append(f"{clean(payee.get('name'))}: {fmt(units)} ({basis}) x Rs.{fmt(rate)} = Rs.{fmt(unrounded)} -> Rs.{fmt(rupee(unrounded))}")
+                else:
+                    units = Decimal(1)
+                    unrounded = rate
+                    explanation.append(f"{clean(payee.get('name'))}: approved fixed amount Rs.{fmt(rate)}")
             if field_rate is not None and Decimal(field_rate) != rate:
                 explanation.append(f"Supervisor rate Rs.{field_rate} differs; Accounts rate Rs.{fmt(rate)} used.")
             person = payee.get("person") or None
@@ -274,6 +289,11 @@ def compute(db, p, *, historical=False):
             payees.append(dict(position=ppos, name=clean(payee.get("name"), 200), person=person, beneficiary=beneficiary,
                                rate=fmt(rate), units=fmt(units), unrounded=fmt(unrounded), amount=fmt(rupee(unrounded))))
             line_total += rupee(unrounded)
+        if team_rate is not None:
+            require(accepted_total is not None, "Resolve missing Scanify counts before splitting the wage.")
+            team_total = rupee(Decimal(accepted_total) * team_rate)
+            require(line_total == team_total, f"Row {pos}: shares must add up to Rs.{fmt(team_total)}.")
+            explanation.insert(0, f"{accepted_total} plates x Rs.{fmt(team_rate)} = Rs.{fmt(team_total)} after rounding.")
         workers += len(payees)
         if basis == "Per plate" and accepted_total is not None:
             unique_plates += accepted_total
@@ -285,7 +305,7 @@ def compute(db, p, *, historical=False):
             if Decimal(difference) != 0:
                 explanation.append(f"Proposed Rs.{fmt(line_total)} vs field sheet Rs.{field_amount}: difference Rs.{difference}")
         total += line_total
-        lines.append(dict(position=pos, label=label, role=role, basis=basis, qr_emp_id=qr, scanify_name=scanify_name,
+        lines.append(dict(position=pos, label=label, role=role, basis=basis, team_rate=fmt(team_rate) if team_rate is not None else None, qr_emp_id=qr, scanify_name=scanify_name,
                           actual_staff=clean(item.get("actual_staff"), 200), identity=identity, book_ref=clean(item.get("book_ref"), 200),
                           field=field, accounts=acct, acct_status=status, accepted=accepted, accepted_total=accepted_total,
                           days=fmt(days) if days is not None else None, field_rate=field_rate, field_amount=field_amount,
@@ -302,7 +322,7 @@ def compute(db, p, *, historical=False):
 def _store(db, cid, result):
     for line in result["lines"]:
         lid = insert(db, "wage_comparison_line", comparison=cid, position=line["position"], label=line["label"], role=line["role"],
-                     basis=line["basis"], qr_emp_id=line["qr_emp_id"], scanify_name=line["scanify_name"], actual_staff=line["actual_staff"],
+                     basis=line["basis"], team_rate=line["team_rate"], qr_emp_id=line["qr_emp_id"], scanify_name=line["scanify_name"], actual_staff=line["actual_staff"],
                      identity=json.dumps([{"id": i["id"], "actual_name": i["actual_name"], "relation": i["relation"]} for i in line["identity"]]),
                      book_ref=line["book_ref"], acct_status=json.dumps(line["acct_status"]),
                      accepted_total=line["accepted_total"], days=line["days"], field_rate=line["field_rate"], field_amount=line["field_amount"],
@@ -400,10 +420,10 @@ def _verify_unchanged(db, c):
     stored = get(db, {"role": "Signatory"}, c["id"])
     payload = dict(ulb=c["ulb"], app_id=c["app_id"], period_from=c["period_from"], period_to=c["period_to"], wage_type=c["wage_type"],
                    snapshot=c["snapshot"], accounts_doc=c["accounts_doc"], field_doc=c["field_doc"],
-                   lines=[dict(label=l["label"], role=l["role"], basis=l["basis"], qr_emp_id=l["qr_emp_id"], actual_staff=l["actual_staff"],
+                   lines=[dict(label=l["label"], role=l["role"], basis=l["basis"], team_rate=l["team_rate"], qr_emp_id=l["qr_emp_id"], actual_staff=l["actual_staff"],
                                book_ref=l["book_ref"], field={x: l[f"field_{x}"] for x in CATS}, accounts={x: l[f"acct_{x}"] for x in CATS},
                                days=l["days"], field_rate=l["field_rate"], field_amount=l["field_amount"], rate_source=l["rate_source"],
-                               remarks=l["remarks"], payees=[dict(name=y["name"], person=y["person"], beneficiary=y["beneficiary"], rate=y["rate"]) for y in l["payees"]])
+                               remarks=l["remarks"], payees=[dict(name=y["name"], person=y["person"], beneficiary=y["beneficiary"], rate=y["rate"], share=y["amount"]) for y in l["payees"]])
                           for l in stored["lines"]])
     fresh = compute(db, payload, historical=True)
     require(fresh["total"] == c["total"] and fresh["unique_plates"] == c["unique_plates"],
@@ -493,6 +513,8 @@ def create_claims(db, u, cid, p):
             evidence = [d for d in (c["field_doc"], c["accounts_doc"]) if d]
             basis_text = (f"{line['accepted_total']} accepted plates x Rs.{payee['rate']}" if line["basis"] == "Per plate" else
                           f"{payee['units']} days x Rs.{payee['rate']}" if line["basis"] == "Per day" else "Approved fixed amount")
+            if line["team_rate"] is not None:
+                basis_text = f"Share of team wage Rs.{line['proposed']} for {line['accepted_total']} plates at Rs.{line['team_rate']}"
             claim = create_claim(db, u, dict(
                 kind="Wages", person=person["id"], ulb=c["ulb"], beneficiary=payee["beneficiary"],
                 title=f"{c['wage_type']} · {c['ulb']} · {c['period_from']} to {c['period_to']}",
@@ -520,7 +542,7 @@ HEADERS = ["Worker / Team", *[f"{c.upper()} Accepted" for c in CATS], "Total Acc
 def _line_row(line):
     rates = sorted({p["rate"] for p in line["payees"]})
     return [line["label"], *[line[f"accepted_{c}"] for c in CATS], line["accepted_total"],
-            " / ".join(rates), line["proposed"], line["remarks"]]
+            line["team_rate"] or " / ".join(rates), line["proposed"], line["remarks"]]
 
 
 def _status_line(c):
@@ -565,7 +587,7 @@ def xlsx(db, u, cid):
     payees.append(["Worker / Team", "Payee", "Basis", "Units", "Accounts rate (average per plate for plate work)", "Unrounded", "Amount (half-up per payee)", "Rate source", "Claim"])
     for line in c["lines"]:
         for p in line["payees"]:
-            payees.append([safe(v) for v in (line["label"], p["name"], line["basis"], p["units"], p["rate"], p["unrounded"], p["amount"], line["rate_source"], p["claim"] or "")])
+            payees.append([safe(v) for v in (line["label"], p["name"], "Team wage share" if line["team_rate"] is not None else line["basis"], p["units"], p["rate"], p["unrounded"], p["amount"], line["rate_source"], p["claim"] or "")])
     notes = book.create_sheet("Calculation notes")
     notes.append(["Worker / Team", "Explanation", "Issues"])
     for line in c["lines"]:

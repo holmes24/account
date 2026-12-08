@@ -9,10 +9,11 @@ import {DataTable,Pill,useLoad,Section,Note,ErrorText,Busy,Reload,L,ddmmyyyy,inr
 const CATS=['h','s','l','d','m'];
 const blankLine=()=>({label:'',role:'Worker',basis:'Per plate',qr_emp_id:'',actual_staff:'',field:{h:'',s:'',l:'',d:'',m:''},accounts:{h:'',s:'',l:'',d:'',m:''},days:'',rate_source:'',field_rate:'',field_amount:'',remarks:'',payees:[{name:'',rate:'',person:''}]});
 
-export function WageComparisons({s,user,seed,clearSeed}:any){
+export function WageComparisons({s,user,seed,clearSeed,openId,clearOpenId}:any){
  const [kind,setKind]=useState(seed?.wage_type==='FE wages'?'FE wages':'Regular wages');
  const [open,O]=useState<any>(seed?{new:true,seed}:null);
  useEffect(()=>{if(seed){setKind(seed.wage_type==='FE wages'?'FE wages':'Regular wages');O({new:true,seed});clearSeed&&clearSeed()}},[seed]);
+ useEffect(()=>{if(openId){O({id:openId});clearOpenId&&clearOpenId()}},[openId]);
  const [status,St]=useState('');const [list,,load]=useLoad<any[]>('wage-comparisons?status='+status,[status,open]);const [pay]=useLoad<any>('wage-payments/status',[status,open]);
  if(open?.new||open?.edit)return <Editor kind={kind} s={s} seed={open.seed} existing={open.edit} done={(id?:number)=>O(id?{id}:null)}/>;
  if(open?.id)return <Detail id={open.id} user={user} back={()=>O(null)} edit={(c:any)=>O({edit:c})} openId={(id:number)=>O({id})}/>;
@@ -111,21 +112,82 @@ function Editor({kind,s,seed,existing,done}:any){
  </div>
 }
 
+type FeMember = {name:string, share?:string, person?:number|null, beneficiary?:number|null};
+type FeTeam = {rate:string, members:FeMember[]};
+
+function teamWage(plates:number, rate:string){
+ if(!/^\d+(?:\.\d{1,12})?$/.test(rate))return null;
+ const [whole,fraction='']=rate.split('.');
+ const scale=10n**BigInt(fraction.length);
+ const numerator=BigInt(plates)*BigInt(whole+fraction);
+ const total=Number((2n*numerator+scale)/(2n*scale));
+ return Number.isSafeInteger(total)?total:null;
+}
+
+function divideTeamWage(total:number, members:FeMember[]){
+ const automatic=members.filter(p=>p.share===undefined).length;
+ const available=Math.max(0,total-members.reduce((sum,p)=>sum+Number(p.share||0),0));
+ if(!automatic)return members.map(p=>p.share!);
+ const base=Math.floor(available/automatic);
+ let extra=available%automatic;
+ return members.map(p=>{
+  if(p.share!==undefined)return p.share;
+  if(extra>0){extra--;return String(base+1)}
+  return String(base);
+ });
+}
+
+function PropertyFeSheet({snap,existing,done,header}:any){
+ const [edits,setEdits]=useState<Record<string,FeTeam>>({});
+ const workers=snap.records.filter(r=>r.worker_type==='FE');
+ function team(row):FeTeam{
+  if(edits[row.qr_emp_id])return edits[row.qr_emp_id];
+  const saved=existing?.lines.find(l=>l.qr_emp_id===row.qr_emp_id && String(existing.snapshot)===String(snap.id));
+  if(saved){
+   const members=saved.payees.map(p=>({name:p.name,beneficiary:p.beneficiary,person:p.person}));
+   const equal=divideTeamWage(Number(saved.proposed),members);
+   return {rate:saved.team_rate??saved.payees[0].rate,members:members.map((p,i)=>({...p,share:Number(equal[i])===Number(saved.payees[i].amount)?undefined:saved.payees[i].amount}))};
+  }
+  const names=row.emp_name.replace(/\bfe\s*\)?\s*$/i,'').split(/\s*&\s*|\s+[x×]\s+/i).map(n=>n.trim()).filter(Boolean);
+  return {rate:'',members:(names.length>1?names:[row.emp_name]).map(name=>({name}))};
+ }
+ const update=(r,next:FeTeam)=>setEdits(prev=>({...prev,[r.qr_emp_id]:next}));
+ const total=(r,t:FeTeam)=>teamWage(CATS.reduce((n,c)=>n+Number(r.categories[c.toUpperCase()]?.value??0),0),t.rate);
+ function allocation(r){
+  const t=team(r), wage=total(r,t), shares=divideTeamWage(wage??0,t.members);
+  const setMembers=(members:FeMember[])=>update(r,{...t,members});
+  const reset=(members:FeMember[])=>setMembers(members.map(p=>({...p,share:undefined})));
+  return <div>{t.members.map((p,i)=><div key={i} className="row gap">
+   <input aria-label={'Payee '+(i+1)+' for '+r.emp_name} value={p.name} placeholder="Worker name" onChange={e=>setMembers(t.members.map((m,j)=>i===j?{name:e.target.value,share:m.share}:m))}/>
+   <input style={{width:88}} aria-label={'Wage share for '+p.name} inputMode="numeric" placeholder="₹ share" disabled={wage===null} value={wage===null?'':shares[i]} onChange={e=>{const value=e.target.value;if(/^\d*$/.test(value))setMembers(t.members.map((m,j)=>i===j?{...m,share:value||undefined}:m))}}/>
+   <button type="button" className="iconbtn" disabled={t.members.length===1} aria-label={'Remove '+p.name} onClick={()=>reset(t.members.filter((_,j)=>j!==i))}><Trash2 size={14}/></button>
+  </div>)}<div className="row gap"><button className="textbtn" disabled={t.members.length>=20} onClick={()=>reset([...t.members,{name:''}])}>Add person</button>
+  {t.members.some(p=>p.share!==undefined)&&<button className="textbtn" onClick={()=>reset(t.members)}>Split equally</button>}
+  {wage!==null&&<small>Team wage {inr(wage)}</small>}</div></div>;
+ }
+ async function save(){
+  const lines=workers.filter(r=>team(r).rate.trim()).map(r=>{
+   const t=team(r), wage=total(r,t);
+   if(wage===null)throw Error('Enter a valid rate for '+r.emp_name);
+   const shares=divideTeamWage(wage,t.members);
+   return {label:r.emp_name+' · '+r.qr_emp_id,qr_emp_id:r.qr_emp_id,role:'FE',basis:'Per plate',team_rate:t.rate,payees:t.members.map((p,i)=>({...p,share:shares[i]}))};
+  });
+  const result=await api('wage-comparisons'+(existing?'/'+existing.id:''),{...header,lines,field_doc:null,accounts_doc:null,version:existing?.version});
+  done(existing?.id||result.id);
+ }
+ return <Section title="FE wages from Scanify" sub="Enter the team's rate per plate. Edit a share to divide the rest among the other workers.">
+  <DataTable rows={workers} empty="No worker names end in FE in this snapshot." cols={[
+   {key:'emp_name',label:'Scanify worker / team'},...CATS.map(c=>({key:c,label:c.toUpperCase(),render:r=>r.categories[c.toUpperCase()]?.value??'Missing'})),
+   {key:'rate',label:'Team rate per plate (₹)',render:r=><input style={{width:85}} aria-label={'Rate for '+r.emp_name} inputMode="decimal" value={team(r).rate} onChange={e=>update(r,{...team(r),rate:e.target.value})}/>},
+   {key:'members',label:'Payees and shares (₹)',render:allocation}
+  ]}/><Busy label="Save FE wage sheet" disabled={!workers.some(r=>team(r).rate.trim())} run={save}/>
+ </Section>;
+}
+
 function FeRateSheet({snap,existing,done,header}:any){
  const [rates,update]=useState<any>({});
  if(!snap)return <Note>Select a Scanify property-count snapshot to prepare FE wages.</Note>;
- if(snap.kind==='property_counts'){
-  const workers=snap.records.filter(r=>r.worker_type==='FE');
-  const rate=r=>rates[r.qr_emp_id]??existing?.lines.find(l=>l.qr_emp_id===r.qr_emp_id)?.payees[0]?.rate??'';
-  return <Section title="FE wages from Scanify"><DataTable rows={workers} empty="No worker names end in FE in this snapshot." cols={[
-   {key:'emp_name',label:'Worker'},
-   ...CATS.map(c=>({key:c,label:c.toUpperCase(),render:r=>r.categories[c.toUpperCase()]?.value??'Missing'})),
-   {key:'rate',label:'Rate per plate (₹)',render:r=><input aria-label={'Rate for '+r.emp_name} inputMode="decimal" value={rate(r)} onChange={e=>update({...rates,[r.qr_emp_id]:e.target.value})}/>}
-  ]}/><Busy label="Save FE wage sheet" disabled={!workers.some(r=>rate(r)!=='')} run={async()=>{
-   const lines=workers.filter(r=>rate(r)!=='').map(r=>({label:r.emp_name+' · '+r.qr_emp_id,qr_emp_id:r.qr_emp_id,role:'FE',basis:'Per plate',payees:[{name:r.emp_name,rate:rate(r)}]}));
-   const result=await api('wage-comparisons'+(existing?'/'+existing.id:''),{...header,lines,field_doc:null,accounts_doc:null,version:existing?.version});done(existing?.id||result.id);
-  }}/></Section>;
- }
+ if(snap.kind==='property_counts')return <PropertyFeSheet snap={snap} existing={existing} done={done} header={header}/>;
  const records=(snap.summary||[]).filter(r=>r.worker_type==='FE'||existing?.lines.some(l=>l.book_ref===JSON.stringify([r.emp_code,r.emp_type])));
  const key=r=>JSON.stringify([r.emp_code,r.emp_type]);
  const value=r=>{
@@ -148,7 +210,7 @@ function FeRateSheet({snap,existing,done,header}:any){
 }
 
 export function ComparisonTable({c,live=false}:any){
- if(c.wage_type==='FE wages'&&c.lines.every(l=>['Per FE unit','Per day','Per plate'].includes(l.basis)))return <Section title="FE wage calculation"><DataTable rows={c.lines} cols={[{key:'scanify_name',label:'Scanify employee'},{key:'basis',label:'Pay basis'},{key:'days',label:'Payable quantity',render:l=>l.basis==='Per plate'?l.accepted_total:l.days},{key:'rate',label:'Rate',render:l=>inr(l.payees[0]?.rate)},{key:'proposed',label:'Wages',money:true}]}/></Section>;
+ if(c.wage_type==='FE wages'&&c.lines.every(l=>['Per FE unit','Per day','Per plate'].includes(l.basis)))return <Section title="FE wage calculation"><DataTable rows={c.lines} cols={[{key:'scanify_name',label:'Scanify employee'},{key:'basis',label:'Pay basis'},{key:'days',label:'Payable quantity',render:l=>l.basis==='Per plate'?l.accepted_total:l.days},{key:'rate',label:'Rate',render:l=>inr(l.team_rate??l.payees[0]?.rate)},{key:'proposed',label:'Wages',money:true},...(c.lines.some(l=>l.team_rate!=null)?[{key:'payees',label:'Payee shares',render:l=>l.payees.map((p,i)=><small key={i} className="block">{p.name} · {inr(p.amount)}</small>)}]:[])]}/></Section>;
  const lines=c.lines.map(l=>live?{...l,...Object.fromEntries(CATS.flatMap(x=>[['field_'+x,l.field[x]],['acct_'+x,l.accounts[x]],['accepted_'+x,l.accepted[x]]])),mismatch:CATS.filter(x=>l.field[x]!=null&&l.accounts[x]!=null&&l.field[x]!==l.accounts[x])}:l);
  return <Section title="Accepted plate counts and wages" sub={`${c.ulb} · ${ddmmyyyy(c.period_from)} to ${ddmmyyyy(c.period_to)} · ${c.accounts_source}${c.snapshot?' #'+c.snapshot:''}`}>
   <div className="summary4"><div><small>Unique accepted plates</small><b>{c.unique_plates}</b></div><div><small>Workers on sheet</small><b>{c.workers}</b></div><div><small>Proposed wages</small><b>{inr(c.total)}</b></div><div><small>Blocking issues</small><b className={c.blocking?'warn':''}>{c.blocking}</b></div></div>

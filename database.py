@@ -111,6 +111,8 @@ def init():
         db.executescript(SCANIFY_SCHEMA)
         from wage_comparisons import SCHEMA as COMPARISON_SCHEMA
         db.executescript(COMPARISON_SCHEMA)
+        if "team_rate" not in {r["name"] for r in db.execute("PRAGMA table_info(wage_comparison_line)")}:
+            db.execute("ALTER TABLE wage_comparison_line ADD COLUMN team_rate TEXT")
         from expense_policies import SCHEMA as POLICY_SCHEMA
         db.executescript(POLICY_SCHEMA)
         from expense_audit import SCHEMA as EXPENSE_AUDIT_SCHEMA

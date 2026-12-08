@@ -363,7 +363,7 @@ const REVIEW_QUEUES=[
  {key:'bills_awaited', label:'Missing bills'}, {key:'open_uploads', label:'Open comparisons'},
  {key:'overlaps', label:'Overlapping periods'}
 ];
-export function SupervisorExpenses({user}:any){
+export function SupervisorExpenses({user,initialOpen,onInitialOpenHandled}:any){
  const canWrite=['Accounts','Signatory'].includes(user?.role);
  const [opts,_e,loadOpts]=useLoad<any>('supervisor-expenses/options');
  const [pc,Pc]=useState('');
@@ -377,6 +377,7 @@ export function SupervisorExpenses({user}:any){
  const queueRows=(key:string)=>key==='all'?base:base.filter(x=>x[key]>0);
  const items=queueRows(queue);
  const openReview=(r:any)=>M({type:'sheet',id:r.id,initialLines:['flagged','bills_awaited'].includes(queue)?queue:'all'});
+ useEffect(()=>{if(initialOpen&&list?.items?.some((x:any)=>String(x.id)===String(initialOpen))){openReview(list.items.find((x:any)=>String(x.id)===String(initialOpen)));onInitialOpenHandled&&onInitialOpenHandled()}},[initialOpen,list]);
  const total=useMemo(()=>sum(items.map((x:any)=>x.total)),[items]);
  const payable=useMemo(()=>sum(items.map((x:any)=>x.payable||'0')),[items]);
  if(!opts)return <Section title="Supervisor expenses"><ErrorText e={_e}/>{!_e&&'Loading…'}</Section>;
