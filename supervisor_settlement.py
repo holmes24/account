@@ -113,6 +113,7 @@ def advances(db, u, supervisor=None, open_only=False):
         a["adjusted"] = fmt(used - _d(a["recovered"]))
         a["against"] = rows(db, "SELECT j.sheet,j.amount,e.period_start,e.period_end,coalesce(e.status,'Draft') status FROM fs_adjust j JOIN fs_expense_sheet e ON e.id=j.sheet "
                                 "WHERE j.advance=? ORDER BY j.id", (a["id"],))
+        a["can_edit"] = not a["cancelled"] and _d(a["recovered"]) == 0 and all(x["status"] == "Draft" for x in a["against"])
         a["due"] = _due(a["date"])
         a["overdue"] = not a["cancelled"] and _d(a["outstanding"]) > 0 and a["due"] < _today()
         if open_only and (a["cancelled"] or _d(a["outstanding"]) <= 0):
@@ -153,6 +154,86 @@ def add_advance(db, u, p):
     audit(db, u["id"], "Recorded advance given to field supervisor" if kind == "Advance" else "Recorded expense paid to field supervisor before the bill",
           "fs_advance", aid, f"{sup['code']} {sup['name']} · {_inr(amt)} on {_ddmm(when)}" + (f" by {mode}" if mode else "")
           + (f" · ref {reference}" if reference else ""))
+    matching = rows(db, "SELECT id FROM fs_expense_sheet WHERE supervisor=? AND status='Draft' AND period_start<=? AND period_end>=?",
+                    (sup["id"], when, when))
+    if len(matching) == 1:
+        auto_adjust_period_advances(db, u, matching[0]["id"])
+    return dict(id=aid)
+
+
+def auto_adjust_period_advances(db, u, sheet_id):
+    """Apply unreturned money to the supervisor's one draft sheet covering its payment date."""
+    import supervisor_expenses as se
+    sheet = se._sheet_row(db, sheet_id)
+    if (sheet.get("status") or "Draft") != "Draft":
+        return []
+    candidates = rows(db, "SELECT a.* FROM fs_advance a WHERE a.supervisor=? AND a.cancelled IS NULL "
+                      "AND a.date>=? AND a.date<=? ORDER BY a.date,a.id",
+                      (sheet["supervisor"], sheet["period_start"], sheet["period_end"]))
+    results = []
+    for advance in candidates:
+        other = rows(db, "SELECT e.id,e.status FROM fs_adjust j JOIN fs_expense_sheet e ON e.id=j.sheet "
+                         "WHERE j.advance=? AND j.sheet!=?", (advance["id"], sheet_id))
+        if other:
+            continue
+        used = _advance_used(db, advance["id"])
+        left = _d(advance["amount"]) - used
+        if left <= 0:
+            continue
+        current = se.detail(db, dict(role="Accounts"), sheet_id)
+        room = max(_d(current["settlement"]["net"]), Decimal(0))
+        applied = min(left, room)
+        if applied <= 0:
+            continue
+        jid = insert(db, "fs_adjust", sheet=sheet_id, kind="advance", advance=advance["id"], date=advance["date"],
+                     amount=fmt(applied), reference=advance["reference"],
+                     note="Automatically matched to expense period", author=u["id"], created=now())
+        name = "Paid before bill" if advance["kind"] == "Paid before bill" else "Advance"
+        _bump_history(db, u, sheet_id, f"{name} automatically matched",
+                      f"{_inr(applied)} applied to the expense sheet covering {_ddmm(advance['date'])}.")
+        results.append(jid)
+    return results
+
+
+def edit_advance(db, u, aid, p):
+    import supervisor_expenses as se
+    import supervisor_payments as sp
+    se.writer(u)
+    current = one(db, "SELECT * FROM fs_advance WHERE id=?", (aid,))
+    require(not current["cancelled"], "Cancelled entries cannot be edited.")
+    require(not db.execute("SELECT 1 FROM fs_advance_back WHERE advance=?", (aid,)).fetchone(),
+            "This entry has a recorded return. Correct the return first.")
+    used = rows(db, "SELECT j.id,j.sheet,j.amount,e.status,e.period_start,e.period_end FROM fs_adjust j "
+                   "JOIN fs_expense_sheet e ON e.id=j.sheet WHERE j.advance=?", (aid,))
+    for row in used:
+        require((row["status"] or "Draft") == "Draft",
+                "Return each matched sheet to Draft before editing this entry.")
+    sup = one(db, "SELECT id,code,name FROM fs_supervisor WHERE id=?", (current["supervisor"],))
+    when = day(p.get("date") or "")
+    amt = amount(str(p.get("amount") or "").replace(",", "").replace("₹", "").strip() or "0", positive=True)
+    kind = clean(p.get("kind"), 30)
+    require(kind in ADVANCE_KINDS, "Choose whether this is an advance or an expense paid before its bill.")
+    mode = sp.pay_mode(p.get("mode"), default="") if p.get("mode") else ""
+    reference = clean(p.get("reference"), 100)
+    if mode and mode != "Cash":
+        require(reference, f"Enter the {sp.REF_LABEL[mode]} of this {mode.lower()} payment.")
+    note = clean(p.get("note"), 500)
+    if kind == "Paid before bill":
+        require(len(note) >= 3, "Say what was paid for, so the bill can be matched later.")
+    reason = clean(p.get("reason"), 500)
+    require(len(reason) >= 3, "Give a reason for this correction.")
+    for row in used:
+        db.execute("DELETE FROM fs_adjust WHERE id=?", (row["id"],))
+        _bump_history(db, u, row["sheet"], "Advance entry returned for editing",
+                      f"Previous adjustment {_inr(row['amount'])} removed while correcting advance {aid}.")
+    db.execute("UPDATE fs_advance SET date=?,amount=?,kind=?,mode=?,paid_from=?,reference=?,note=? WHERE id=?",
+               (when, fmt(amt), kind, mode, clean(p.get("paid_from"), 60), reference, note, aid))
+    audit(db, u["id"], "Edited advance entry", "fs_advance", aid,
+          f"{sup['code']} {sup['name']} · {_inr(amt)} on {_ddmm(when)} · {kind}. Reason: {reason}")
+    matching = rows(db, "SELECT id FROM fs_expense_sheet WHERE supervisor=? AND status='Draft' AND period_start<=? AND period_end>=?",
+                    (sup["id"], when, when))
+    if len(matching) == 1:
+        auto_adjust_period_advances(db, u, matching[0]["id"])
     return dict(id=aid)
 
 

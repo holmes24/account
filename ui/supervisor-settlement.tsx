@@ -13,8 +13,8 @@ export const PAY_MODES=['Bank transfer','UPI','Cash','Cheque'];
 export const REF_LABEL:any={'Bank transfer':'UTR','UPI':'UPI transaction ID','Cash':'Voucher no. (optional)','Cheque':'Cheque no.'};
 
 /** Record money given to a field supervisor before their sheet: an advance, or an expense paid at once whose bill comes later. */
-export function AdvanceForm({supervisor,name,close,saved,kind='Advance'}:any){
- const [p,P]=useState({date:today(),amount:'',mode:'Bank transfer',paid_from:'',reference:'',note:'',kind});
+export function AdvanceForm({supervisor,name,close,saved,kind='Advance',existing}:any){
+ const [p,P]=useState(()=>existing?{date:existing.date,amount:existing.amount,mode:existing.mode||'Cash',paid_from:existing.paid_from||'',reference:existing.reference||'',note:existing.note||'',kind:existing.kind,reason:''}:{date:today(),amount:'',mode:'Bank transfer',paid_from:'',reference:'',note:'',kind});
  const [err,E]=useState('');
  const now=p.kind==='Paid before bill';
  return <Modal title={now?`Pay ${name} now, settle when the bill comes`:`Advance given to ${name}`} sub={now?'Use this when you pay an expense straight away (hotel, travel, an urgent purchase) before the sheet or bill arrives. When the sheet comes, take it off there, like an advance.':'Enter it once here. Adjust it later on the expense sheet it is spent against; what is not adjusted stays outstanding.'} onClose={close}>
@@ -26,8 +26,9 @@ export function AdvanceForm({supervisor,name,close,saved,kind='Advance'}:any){
    <L label={REF_LABEL[p.mode]}><input value={p.reference} onChange={e=>P({...p,reference:e.target.value.toUpperCase()})}/></L>
    <L label="Paid from (optional)"><input value={p.paid_from} onChange={e=>P({...p,paid_from:e.target.value})} placeholder="e.g. YES BANK, office cash"/></L>
    <L label={now?'What was paid for':'Note (optional)'} wide><input value={p.note} onChange={e=>P({...p,note:e.target.value})} placeholder={now?'e.g. hotel at Panvel, 3 nights':'e.g. for Nagpur trip'}/></L>
+   {existing&&<L label="Reason for edit" wide><input value={p.reason} onChange={e=>P({...p,reason:e.target.value})} placeholder="e.g. corrected amount or date"/></L>}
   </div><ErrorText e={err}/></div>
-  <footer><button className="soft" onClick={close}>Cancel</button><button className="primary" onClick={async()=>{E('');try{await api('supervisor-expenses/advances',{...p,supervisor});saved()}catch(x:any){E(x.message)}}}>Save</button></footer>
+  <footer><button className="soft" onClick={close}>Cancel</button><button className="primary" onClick={async()=>{E('');try{await api(existing?`supervisor-expenses/advances/${existing.id}/edit`:'supervisor-expenses/advances',{...p,supervisor});saved()}catch(x:any){E(x.message)}}}>{existing?'Save changes':'Save'}</button></footer>
  </Modal>;
 }
 
@@ -142,7 +143,7 @@ export function Settlement({s,id,canWrite,changed}:any){
 export function AdvancesSection({canWrite,supervisors,open}:any){
  const [all,setAll]=useState(false);
  const [list,err,load]=useLoad<any>('supervisor-expenses/advances'+(all?'':'?open=1'),[all]);
- const [add,A]=useState<any>(null);const [pick,Pk]=useState('');const [stmt,Stmt]=useState<number>(0);const [ret,Ret]=useState<any>(null),[rerr,RE]=useState('');
+ const [add,A]=useState<any>(null);const [editing,Edit]=useState<any>(null);const [pick,Pk]=useState('');const [stmt,Stmt]=useState<number>(0);const [ret,Ret]=useState<any>(null),[rerr,RE]=useState('');
  const items=list?.items||[];
  const total=items.reduce((t:number,a:any)=>t+Number(a.outstanding||0),0);
  return <Section title="Advances and money paid before the bill" sub="Money given to a supervisor before their sheet: an advance, or an expense paid straight away. Each stays outstanding until it is taken off an expense sheet (Settlement, on the sheet) or returned. Over 7 days unsettled shows as overdue."
@@ -157,7 +158,7 @@ export function AdvancesSection({canWrite,supervisors,open}:any){
    {key:'date',label:'Given on',render:(r:any)=><>{ddmmyyyy(r.date)}{r.overdue&&<span className="pill red">Overdue</span>}<small>{r.kind==='Paid before bill'?'Paid before bill':'Advance'}{r.mode?' · '+r.mode:''}</small></>},{key:'amount',label:'Amount',money:true},{key:'adjusted',label:'Taken off sheets',money:true},{key:'recovered',label:'Returned',render:(r:any)=>Number(r.recovered)>0?<>{inr(r.recovered)}{(r.returns||[]).map((x:any,i:number)=><small key={i}>{ddmmyyyy(x.date)}{x.mode?' · '+x.mode:''}</small>)}</>:'—',num:true},{key:'outstanding',label:'Still to adjust',money:true},
    {key:'reference',label:'Reference',render:(r:any)=><>{r.reference||'—'}<small>{[r.paid_from,r.note].filter(Boolean).join(' · ')}</small></>},
    {key:'against',label:'Taken off on',render:(r:any)=>r.cancelled?<span className="pill grey">Cancelled: {r.cancel_reason}</span>:(r.against||[]).map((j:any)=><small key={j.sheet}>{inr(j.amount)} on sheet {ddmmyyyy(j.period_start)}–{ddmmyyyy(j.period_end)}</small>)},
-   {key:'id',label:'',render:(r:any)=><span className="row gap"><button className="textbtn small" onClick={()=>Stmt(r.supervisor)}>Statement</button>{canWrite&&!r.cancelled?<span className="row gap">{Number(r.outstanding)>0&&<button className="textbtn small" onClick={()=>Ret({adv:r,amount:'',rdate:today(),mode:'Cash',reference:''})}>Money returned</button>}{!Number(r.recovered)&&(r.against||[]).every((j:any)=>j.status==='Draft'||j.status==='Submitted')&&<Busy cls="textbtn danger small" label="Cancel" run={async()=>{const on=(r.against||[]).length?` It is taken off ${(r.against||[]).map((j:any)=>'the sheet '+ddmmyyyy(j.period_start)+'–'+ddmmyyyy(j.period_end)).join(' and ')}; ${inr(r.adjusted)} goes back on ${(r.against||[]).length>1?'those sheets':'that sheet'}.`:'';const reason=window.prompt(`Cancel this ${r.kind==='Paid before bill'?'pay-now':'advance'} entry?${on} Type the reason (for example: entered twice).`);if(!reason)return;await api(`supervisor-expenses/advances/${r.id}/cancel`,{reason});await load()}}/>}</span>:null}</span>}]}
+   {key:'id',label:'',render:(r:any)=><span className="row gap"><button className="textbtn small" onClick={()=>Stmt(r.supervisor)}>Statement</button>{canWrite&&!r.cancelled?<span className="row gap">{r.can_edit&&<button className="textbtn small" onClick={()=>Edit(r)}>Edit</button>}{Number(r.outstanding)>0&&<button className="textbtn small" onClick={()=>Ret({adv:r,amount:'',rdate:today(),mode:'Cash',reference:''})}>Money returned</button>}{!Number(r.recovered)&&(r.against||[]).every((j:any)=>j.status==='Draft'||j.status==='Submitted')&&<Busy cls="textbtn danger small" label="Cancel" run={async()=>{const on=(r.against||[]).length?` It is taken off ${(r.against||[]).map((j:any)=>'the sheet '+ddmmyyyy(j.period_start)+'–'+ddmmyyyy(j.period_end)).join(' and ')}; ${inr(r.adjusted)} goes back on ${(r.against||[]).length>1?'those sheets':'that sheet'}.`:'';const reason=window.prompt(`Cancel this ${r.kind==='Paid before bill'?'pay-now':'advance'} entry?${on} Type the reason (for example: entered twice).`);if(!reason)return;await api(`supervisor-expenses/advances/${r.id}/cancel`,{reason});await load()}}/>}</span>:null}</span>}]}
    empty="No advances outstanding."/>
   {ret&&<Modal title={`Advance money returned by ${ret.adv.supervisor_name}`} sub={`Advance of ${inr(ret.adv.amount)} given ${ddmmyyyy(ret.adv.date)}; ${inr(ret.adv.outstanding)} not yet spent or returned.`} onClose={()=>Ret(null)}>
    <div className="pad"><div className="fields">
@@ -169,6 +170,7 @@ export function AdvancesSection({canWrite,supervisors,open}:any){
    <footer><button className="soft" onClick={()=>Ret(null)}>Cancel</button><button className="primary" onClick={async()=>{RE('');try{await api(`supervisor-expenses/advances/${ret.adv.id}/return`,{date:ret.rdate||today(),amount:ret.amount,mode:ret.mode,reference:ret.reference});Ret(null);await load()}catch(x:any){RE(x.message)}}}>Save</button></footer>
   </Modal>}
   {add&&<AdvanceForm supervisor={add.id} name={add.name} kind={add.kind} close={()=>A(null)} saved={async()=>{A(null);Pk('');await load()}}/>}
+  {editing&&<AdvanceForm supervisor={editing.supervisor} name={editing.supervisor_name} existing={editing} close={()=>Edit(null)} saved={async()=>{Edit(null);await load()}}/>}
   {stmt>0&&<Statement supervisor={stmt} open={open?(id:number)=>{Stmt(0);open(id)}:undefined} close={async()=>{Stmt(0);await load()}}/>}
  </Section>;
 }

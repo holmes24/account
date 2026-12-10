@@ -28,7 +28,8 @@ TRAVEL = {"Travelling", "Auto", "Petrol"}
 # One amount above this on a single line is flagged as a possible typing slip (for example 1,00,000 for 10,000).
 LARGE_AMOUNT = Decimal(10000)
 
-
+
+
 # The columns every sheet shows, used or not, in the app, the Excel sheet and the print (the paper form's main heads).
 STANDARD_CATEGORIES = ["Xerox", "Travelling", "Water bottle", "Auto", "Hotel / Lodge", "Fooding", "Other"]
 
@@ -82,6 +83,7 @@ CREATE TABLE IF NOT EXISTS fs_pc(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQ
 CREATE TABLE IF NOT EXISTS fs_supervisor(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '',
   ulb TEXT NOT NULL DEFAULT '', pc INTEGER REFERENCES fs_pc, external_id TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
   created TEXT NOT NULL, modified TEXT NOT NULL, archived TEXT);
+CREATE TABLE IF NOT EXISTS fs_cycle(scope TEXT PRIMARY KEY, start TEXT NOT NULL, end TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS fs_expense_sheet(id INTEGER PRIMARY KEY, supervisor INTEGER NOT NULL REFERENCES fs_supervisor,
   period_start TEXT NOT NULL, period_end TEXT NOT NULL, submitted_on TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '',
   ulb TEXT NOT NULL DEFAULT '', pc_name TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1,
@@ -285,7 +287,7 @@ def pick_lists(db, u):
         ulbs = []
     ulbs = sorted(set(ulbs) | {r["ulb"] for r in db.execute("SELECT DISTINCT ulb FROM fs_supervisor WHERE ulb!=''")}, key=str.lower)
     import supervisor_payments as sp
-    return dict(pcs=pcs, ulbs=ulbs, categories=CATEGORIES, payment_modes=PAYMENT_MODES, pay_modes=sp.MODES, ref_labels=sp.REF_LABEL,
+    return dict(cycles={r["scope"]: [r["start"],r["end"]] for r in rows(db,"SELECT * FROM fs_cycle")}, pcs=pcs, ulbs=ulbs, categories=CATEGORIES, payment_modes=PAYMENT_MODES, pay_modes=sp.MODES, ref_labels=sp.REF_LABEL,
                 supervisors=supervisors(db, u))
 
 
@@ -502,6 +504,8 @@ def add_bill(db, u, p):
     total = sum((_total(x["amounts"]) for x in lines), Decimal(0))
     _history(db, u, sheet_id, version, event, dict(bill=bill, submitted_on=submitted, lines=len(lines), amount=fmt(total),
                                                      added=[_describe(x) for x in lines]))
+    import supervisor_settlement
+    supervisor_settlement.auto_adjust_period_advances(db, u, sheet_id)
     return dict(id=sheet_id, updated=bool(existing), version=version)
 
 
@@ -728,7 +732,7 @@ def checks(db, s):
                 company_paid=fmt(company), payable_total=fmt(eligible), shared_trips=shared)
 
 
-def listing(db, u, search="", pc="", supervisor=""):
+def listing(db, u, search="", pc="", supervisor="", ulb="", start="", end=""):
     reader(u)
     sql = ("SELECT e.id,e.supervisor,s.code supervisor_code,e.name,e.phone,e.ulb,e.pc_name,e.period_start,e.period_end,e.submitted_on,"
            "e.version,e.modified,e.status,(SELECT count(*) FROM fs_expense_line l WHERE l.sheet=e.id) lines "
@@ -741,6 +745,15 @@ def listing(db, u, search="", pc="", supervisor=""):
         sql += " AND e.pc_name LIKE ?"; args.append(f"%{pc.strip()}%")
     if supervisor:
         sql += " AND e.supervisor=?"; args.append(int(supervisor))
+    if ulb:
+        sql += " AND e.ulb=?"
+        args.append(ulb)
+    if start:
+        sql += " AND e.period_end>=?"
+        args.append(day(start))
+    if end:
+        sql += " AND e.period_start<=?"
+        args.append(day(end))
     out = rows(db, sql + " ORDER BY e.period_start DESC,e.name COLLATE NOCASE", args)
     for x in out:
         x["overlaps"] = len(overlapping(db, x["supervisor"], x["period_start"], x["period_end"], exclude=x["id"]))
@@ -823,6 +836,12 @@ def edit_sheet(db, u, sheet_id, p):
     _history(db, u, sheet_id, version, "Edited supervisor expense sheet",
              dict(reason=clean(p.get("reason"), 500), header=changes, added=added, changed=changed,
                   removed=[_describe(x) for x in removed], total_before=before, total_after=after))
+    auto_matches = rows(db, "SELECT id FROM fs_adjust WHERE sheet=? AND kind='advance' AND note='Automatically matched to expense period'", (sheet_id,))
+    if auto_matches:
+        db.execute("DELETE FROM fs_adjust WHERE sheet=? AND kind='advance' AND note='Automatically matched to expense period'", (sheet_id,))
+        import supervisor_settlement
+        supervisor_settlement._bump_history(db, u, sheet_id, "Automatic advance matches recalculated", "Rechecking recorded advances against the edited expense total.")
+        supervisor_settlement.auto_adjust_period_advances(db, u, sheet_id)
     return dict(id=sheet_id, version=version)
 
 

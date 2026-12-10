@@ -83,6 +83,8 @@ def session(req:Request):
 
 from extensions import build_router
 app.include_router(build_router(user))
+from v2_api import build_v2_router
+app.include_router(build_v2_router(user))
 
 @app.post("/api/setup")
 def setup(p:dict,req:Request):
@@ -399,6 +401,17 @@ async def whatsapp(req:Request):
 
 @app.get("/")
 def index(): return FileResponse(BASE/"static"/"index.html")
+
+# FieldLedger v2 (new design), built from web/ into static/v2. Every /v2 page serves the same index.html;
+# the browser router picks the screen. The classic screens above stay unchanged.
+V2=(BASE/"static"/"v2").resolve()
+@app.get("/v2")
+@app.get("/v2/{rest:path}")
+def v2(rest:str=""):
+    target=(V2/rest).resolve() if rest else V2
+    if rest and target.is_file() and V2 in target.parents: return FileResponse(target)
+    if not (V2/"index.html").exists(): raise HTTPException(404,"The new design is not built yet. In the web folder run: npm install, then npm run build.")
+    return FileResponse(V2/"index.html",headers={"Cache-Control":"no-store"})
 
 app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
 

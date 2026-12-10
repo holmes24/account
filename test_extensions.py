@@ -1187,7 +1187,7 @@ class SupervisorExpenses(Base):
         self.assertEqual(s["category_totals"]["Auto"], "1552.31")
         self.assertIsNone(st["last_paid"])
         self.ok(self.acct.post(f"/api/supervisor-expenses/{sid}/last-paid", json=dict(date="2026-08-18", amount="3201", period_start="2026-07-29", period_end="2026-08-02")))
-        adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=s["supervisor"], date="2026-08-19", amount="2,000", reference="Adv 19/08")))["id"]
+        adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=s["supervisor"], date="2026-08-17", amount="2,000", reference="Prior-period advance")))["id"]
         by_pc = self.ok(self.acct.get("/api/reports/supervisor-advances-by-pc?format=json"))["rows"]
         self.assertEqual(by_pc[-1][0], "Total")
         self.assertIn("2000", [str(r[4]).replace(",", "").split(".")[0] for r in by_pc[:-1]])
@@ -1257,10 +1257,10 @@ class SupervisorExpenses(Base):
         st = self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]
         self.assertEqual((st["release"], st["payable"], st["open_holds"]), ("300", "800", []))
         # Advance: part taken off a sheet, part returned in cash; the rest cannot be returned twice.
-        adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-09-06", amount="1000")))["id"]
+        adv = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-08-31", amount="1000")))["id"]
         self.ok(self.acct.post(f"/api/supervisor-expenses/{second}/adjust", json=dict(kind="advance", advance=adv, amount="600")))
         self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{second}"))["settlement"]["payable"], "200")
-        self.assertIn("before", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-01", amount="100")).json()["detail"])
+        self.assertIn("before", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-08-30", amount="100")).json()["detail"])
         self.assertIn("Only", self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-12", amount="500")).json()["detail"])
         self.assertEqual(self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{adv}/return", json=dict(date="2026-09-12", amount="400", mode="Cash")))["outstanding"], "0")
         a = next(x for x in self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}"))["items"] if x["id"] == adv)
@@ -1286,7 +1286,8 @@ class SupervisorExpenses(Base):
         items = {a["id"]: a for a in self.ok(self.acct.get(f"/api/supervisor-expenses/advances?supervisor={sup}"))["items"]}
         self.assertEqual((items[paid_now]["kind"], items[paid_now]["mode"], items[cash_adv]["mode"]), ("Paid before bill", "UPI", "Cash"))
         self.assertTrue(items[cash_adv]["overdue"], "An advance older than 7 days with nothing settled is overdue")
-        self.ok(self.acct.post(f"/api/supervisor-expenses/{first}/adjust", json=dict(kind="advance", advance=paid_now)))
+        matched = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]["adjustments"]
+        self.assertEqual([row["advance"] for row in matched], [paid_now])
         adj = self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]["adjustments"]
         self.assertEqual((adj[0]["advance_kind"], self.ok(self.acct.get(f"/api/supervisor-expenses/{first}"))["settlement"]["payable"]), ("Paid before bill", "440"))
         self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{cash_adv}/return", json=dict(date="2026-10-04", amount="100", mode="cash")))
@@ -1347,7 +1348,8 @@ class SupervisorExpenses(Base):
         # A pay-now entered twice by mistake: cancelling it puts the money back on the draft sheet, with the reason in its history.
         twice = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-11-02", amount="400", kind="Paid before bill",
                                                                                     mode="Cash", note="Hotel paid on the spot")))["id"]
-        self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/adjust", json=dict(kind="advance", advance=twice)))
+        matched = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))["settlement"]["adjustments"]
+        self.assertEqual([row["advance"] for row in matched], [twice])
         self.assertEqual(self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))["settlement"]["payable"], "1100")
         self.assertIn("reason", self.acct.post(f"/api/supervisor-expenses/advances/{twice}/cancel", json=dict(reason="")).json()["detail"])
         self.assertEqual(self.ok(self.acct.post(f"/api/supervisor-expenses/advances/{twice}/cancel", json=dict(reason="entered twice")))["sheets"], [sheet])
@@ -1357,7 +1359,8 @@ class SupervisorExpenses(Base):
         # Once the sheet is approved, a pay-now taken off it cannot be cancelled until the sheet goes back to draft.
         kept = self.ok(self.acct.post("/api/supervisor-expenses/advances", json=dict(supervisor=sup, date="2026-11-02", amount="300", kind="Paid before bill",
                                                                                    mode="Cash", note="Hotel advance on the spot")))["id"]
-        self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/adjust", json=dict(kind="advance", advance=kept)))
+        matched = self.ok(self.acct.get(f"/api/supervisor-expenses/{sheet}"))["settlement"]["adjustments"]
+        self.assertEqual([row["advance"] for row in matched], [kept])
         self.ok(self.acct.post(f"/api/supervisor-expenses/{sheet}/action", json=dict(action="Submit")))
         self.ok(self.sig.post(f"/api/supervisor-expenses/{sheet}/action", json=dict(action="Approve")))
         self.assertIn("approved", self.acct.post(f"/api/supervisor-expenses/advances/{kept}/cancel", json=dict(reason="wrong")).json()["detail"])
