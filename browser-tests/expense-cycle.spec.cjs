@@ -31,6 +31,7 @@ test('All dates preserves the repeating expense cycle', async ({ page }) => {
   await expect(supervisor).toHaveValue('');
   await expect(supervisor.locator('option').last()).toContainText('West ULB supervisor');
   await ulb.selectOption('');
+  await ulb.selectOption('East ULB');
   const save = page.getByRole('button', {name:'Use as repeating cycle'});
   await save.click();
   await expect(page.getByText('Choose a start and end date for the repeating cycle.')).toBeVisible();

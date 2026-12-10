@@ -274,7 +274,7 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
     <PayPanel s={s} id={id} user={user} canWrite={canWrite} compare={compare} changed={async()=>{await load();changed()}}/>
     <div className="auditFilter"><h3>Expense lines</h3><div role="group" aria-label="Filter expense lines">{[['all','All lines',reviewedLines.length],['flagged','Policy flags',exceptions.length],['bills_awaited','Missing bills',pendingBills.length]].map(([key,label,count])=><button key={key} className="soft" aria-pressed={lineFilter===key} onClick={()=>setLineFilter(key)}>{label} ({count})</button>)}</div></div>
     {lineFilter!=='all'&&!visibleLines.length&&<p role="status">No lines match this filter.</p>}
-    {canWrite&&s.pay?.status==='Draft'?<>
+    {canWrite&&s.pay?.status==='Draft'&&lineFilter==='all'?<>
      <LinesGrid lines={draftLines||s.lines} set={DraftLines} categories={opts.categories} modes={opts.payment_modes} period={[s.period_start,s.period_end]} suggest={suggest}/>
      <ErrorText e={lineError}/><div className="row gap mt"><button className="primary" onClick={saveLines}>Save expense lines</button></div>
     </>:<div className="dt-wrap fs-sheet"><table className="dt" aria-label="Expense lines"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th></tr></thead>
