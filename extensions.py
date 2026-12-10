@@ -413,6 +413,11 @@ def build_router(user):
         with transaction() as db:
             return ss.cancel_advance(db, u, aid, p)
 
+    @r.post("/supervisor-expenses/advances/{aid}/edit")
+    def fs_edit_advance(aid: int, p: dict, u=Depends(user)):
+        with transaction() as db:
+            return ss.edit_advance(db, u, aid, p)
+
     @r.post("/supervisor-expenses/advances/{aid}/return")
     def fs_return_advance(aid: int, p: dict, u=Depends(user)):
         with transaction() as db:
@@ -479,10 +484,23 @@ def build_router(user):
         with transaction() as db:
             return {"id": sp.reverse(db, u, wid, p)}
 
+    @r.post("/supervisor-expenses/cycle")
+    def save_expense_cycle(p: dict, u=Depends(user)):
+        with transaction() as db:
+            se.writer(u)
+            start, end = se._period(p)
+            scope = str(p.get("scope", ""))
+            if scope.startswith("sup:"):
+                se._supervisor(db, int(scope[4:]))
+            elif not (scope == "accounts" or scope.startswith("ulb:") and scope[4:].strip()):
+                raise ValueError("Choose a valid cycle scope.")
+            db.execute("INSERT INTO fs_cycle(scope,start,end) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET start=excluded.start,end=excluded.end", (scope,start,end))
+            return {"saved": True}
+
     @r.get("/supervisor-expenses")
-    def fs_list(search: str = "", pc: str = "", supervisor: str = "", u=Depends(user)):
+    def fs_list(search: str = "", pc: str = "", supervisor: str = "", ulb: str = "", start: str = "", end: str = "", u=Depends(user)):
         with connect() as db:
-            return {"items": se.listing(db, u, search, pc, supervisor)}
+            return {"items": se.listing(db, u, search, pc, supervisor, ulb, start, end)}
 
     @r.post("/supervisor-expenses")
     def fs_add_bill(p: dict, u=Depends(user)):

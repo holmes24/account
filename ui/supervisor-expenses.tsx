@@ -97,6 +97,16 @@ const presetWho=(opts:any,preset:any)=>{
  return {supervisor:s?.id,name:s?.name||'',phone:s?.phone||'',ulb:s?.ulb||'',pc_name:s?.pc_name||''};
 };
 
+const dayMillis=86400000;
+function expenseCycle(opts, supervisor, ulb){
+ const cycles=opts?.cycles||{};
+ const range=cycles['sup:'+supervisor]||cycles['ulb:'+ulb]||cycles.accounts;
+ if(!range)return null;
+ const start=Date.parse(range[0]), end=Date.parse(range[1]), span=end-start+dayMillis;
+ const offset=Math.floor((Date.parse(today())-start)/span)*span;
+ return [start+offset,end+offset].map(ms=>new Date(ms).toISOString().slice(0,10));
+}
+
 function BillForm({opts,close,saved,preset}:any){
  const [start0,end0]=monthRange();
  const [who,Who]=useState<any>(()=>presetWho(opts,preset));
@@ -106,6 +116,11 @@ function BillForm({opts,close,saved,preset}:any){
  const [overlaps,O]=useState<any[]>([]),[into,Into]=useState<string>('');
  const candidates=nameMatches(opts,who.name).filter(s=>!who.pc_name||sameName(s.pc_name,who.pc_name));
  const sup=who.supervisor||(candidates.length===1?candidates[0].id:'');
+ useEffect(()=>{
+  if(preset?.period_start)return;
+  const range=expenseCycle(opts,sup,who.ulb)||monthRange();
+  P(prev=>({...prev,period_start:range[0],period_end:range[1]}));
+ },[sup,who.ulb]);
  useEffect(()=>{
    let active=true; X(null);O([]);Into('');
    if(sup&&p.period_start&&p.period_end){
@@ -203,6 +218,8 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
  const [s,err,load]=useLoad<any>('supervisor-expenses/'+id);
  const [ups]=useLoad<any>('supervisor-expenses/uploads?sheet='+id);
  const [edit,Ed]=useState<any>(null);
+ const [draftLines,DraftLines]=useState<any[]|null>(null),[lineError,LineError]=useState('');
+ useEffect(()=>{if(s?.pay?.status==='Draft')DraftLines(s.lines.map((l:any)=>({...l,amounts:{...l.amounts},details:{...l.details,cuts:{...l.details?.cuts}}})))},[s]);
  const [lineFilter,setLineFilter]=useState(initialLines);
  const [e2,E2]=useState('');
  if(!s)return <Modal title="Supervisor expense sheet" onClose={close} wide><div className="pad">{err?<ErrorText e={err}/>:'Loading…'}</div></Modal>;
@@ -219,6 +236,7 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
  const visibleLines=lineFilter==='flagged'?exceptions:lineFilter==='bills_awaited'?pendingBills:reviewedLines;
  const startEdit=()=>Ed({h:{period_start:s.period_start,period_end:s.period_end,submitted_on:s.submitted_on,name:s.name,phone:s.phone,ulb:s.ulb,pc_name:s.pc_name,note:s.note,reason:''},lines:s.lines.map((l:any)=>({...l,key:l.id}))});
  const saveEdit=async()=>{E2('');try{await api('supervisor-expenses/'+id,{...edit.h,version:s.version,lines:cleanLines(edit.lines)});Ed(null);await load();changed()}catch(x:any){E2(x.message)}};
+ const saveLines=async()=>{LineError('');try{await api('supervisor-expenses/'+id,{period_start:s.period_start,period_end:s.period_end,submitted_on:s.submitted_on,name:s.name,phone:s.phone,ulb:s.ulb,pc_name:s.pc_name,note:s.note,reason:'Edited expense lines directly',version:s.version,lines:cleanLines(draftLines||s.lines)});await load();changed()}catch(x:any){LineError(x.message)}};
  return <Modal title={`${s.name} · ${ddmmyyyy(s.period_start)} to ${ddmmyyyy(s.period_end)}`} sub={[`Supervisor ID ${s.supervisor_code}`,s.ulb||'No ULB',s.pc_name?'PC '+s.pc_name:'No PC',s.phone||'No contact number',s.submitted_on?'Form submitted '+ddmmyyyy(s.submitted_on):''].filter(Boolean).join(' · ')} onClose={close} wide>
   <div className="pad">
    {edit?<>
@@ -246,7 +264,7 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
     {canWrite&&s.pay?.status==='Draft'&&<div className="row gap" style={{marginBottom:12}}>
      <button className="soft" onClick={()=>addBill({supervisor:s.supervisor,period_start:s.period_start,period_end:s.period_end})}><Plus size={14}/>Add another bill</button>
      <button className="soft" onClick={()=>upload({supervisor:s.supervisor,period_start:s.period_start,period_end:s.period_end})}><Upload size={14}/>Compare with supervisor's sheet</button>
-     <button className="soft" onClick={startEdit}><Pencil size={14}/>Correct this sheet</button>
+     <button className="soft" onClick={startEdit}><Pencil size={14}/>Edit sheet details</button>
      <a className="soft" href={`/api/supervisor-expenses/${id}/xlsx`}><Download size={14}/>Download Excel</a><a className="soft" target="_blank" rel="noopener" href={`/api/supervisor-expenses/${id}/print`}><Printer size={14}/>Print sheet</a>
     </div>}
     {s.checks?.flagged>0&&<Note kind="warn">{s.checks.flagged} line{s.checks.flagged===1?' needs':'s need'} checking: see the “Check” column. Nothing is deducted until you enter it: press “Correct this sheet” and type the cut in the Less box under the amount.{s.checks.provisional?' Some rules are still waiting for Signatory approval in Rate master.':''}</Note>}
@@ -256,11 +274,14 @@ function SheetView({id,initialLines="all",opts,close,changed,addBill,canWrite,up
     <PayPanel s={s} id={id} user={user} canWrite={canWrite} compare={compare} changed={async()=>{await load();changed()}}/>
     <div className="auditFilter"><h3>Expense lines</h3><div role="group" aria-label="Filter expense lines">{[['all','All lines',reviewedLines.length],['flagged','Policy flags',exceptions.length],['bills_awaited','Missing bills',pendingBills.length]].map(([key,label,count])=><button key={key} className="soft" aria-pressed={lineFilter===key} onClick={()=>setLineFilter(key)}>{label} ({count})</button>)}</div></div>
     {lineFilter!=='all'&&!visibleLines.length&&<p role="status">No lines match this filter.</p>}
-    <div className="dt-wrap fs-sheet"><table className="dt" aria-label="Expense lines"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th></tr></thead>
+    {canWrite&&s.pay?.status==='Draft'?<>
+     <LinesGrid lines={draftLines||s.lines} set={DraftLines} categories={opts.categories} modes={opts.payment_modes} period={[s.period_start,s.period_end]} suggest={suggest}/>
+     <ErrorText e={lineError}/><div className="row gap mt"><button className="primary" onClick={saveLines}>Save expense lines</button></div>
+    </>:<div className="dt-wrap fs-sheet"><table className="dt" aria-label="Expense lines"><thead><tr><th>Date</th><th>Description</th>{used.map((c:string)=><th key={c} className="num">{c}</th>)}<th className="num">Total</th><th>Check</th></tr></thead>
      <tbody>{visibleLines.map(({l,real,flags})=>{const extra=[l.details?.km&&l.details.km+' km',l.details?.qty&&'qty '+l.details.qty,l.details?.separate_auto&&'separate auto'].filter(Boolean).join(' · ');
       return <tr key={l.id} className={real.length?'fs-flagged':''}><td>{ddmmyyyy(l.date)}</td><td>{l.description||'—'}<small>{[shortMode(l.payment_mode),extra,l.note].filter(Boolean).join(' · ')}</small><BillMark l={l} canWrite={canWrite&&s.pay?.status!=='Rejected'} changed={async()=>{await load();changed()}}/></td>{used.map((c:string)=><td key={c} className="num">{l.amounts[c]?inr(l.amounts[c]):''}{l.details?.cuts?.[c]&&<small className="fs-red">− {inr(l.details.cuts[c])}</small>}</td>)}<td className="num"><BillAmount line={l}/>{cutTotal(l)>0&&<small className="fs-red">− {inr(cutTotal(l))}{l.details?.cut_reason?' · '+l.details.cut_reason:''}</small>}</td>
       <td className="fs-check">{real.length?real.map((t:string,k:number)=><span key={k} className="fs-flag">⚠ {t}</span>):<span className="fs-ok">✓ OK</span>}{flags.includes(ADV)&&<small className="muted">Paid in cash, not QR</small>}</td></tr>})}</tbody>
-     <tfoot><tr><td></td><td><b>Sheet total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td></tr></tfoot></table></div>
+     <tfoot><tr><td></td><td><b>Sheet total</b></td>{used.map((c:string)=><td key={c} className="num"><b>{inr(s.category_totals[c])}</b></td>)}<td className="num"><b>{inr(s.total)}</b></td><td></td></tr></tfoot></table></div>}
     <h3 className="mt">Category totals</h3>
     <div className="fs-cats">{used.map((c:string)=><div key={c} className={Number(s.category_totals[c])>0?'':'muted'}><span>{c}</span><b>{inr(s.category_totals[c])}</b></div>)}<div className="fs-grand"><span>Grand total</span><b>{inr(s.total)}</b></div></div>
     {canWrite&&s.pay?.status==='Draft'&&<MergeOrDelete s={s} id={id} changed={changed} close={close} open={reopen}/>}
@@ -368,7 +389,29 @@ export function SupervisorExpenses({user,initialOpen,onInitialOpenHandled}:any){
  const [opts,_e,loadOpts]=useLoad<any>('supervisor-expenses/options');
  const [pc,Pc]=useState('');
  const [st,St]=useState('');
- const [list,err,load]=useLoad<any>('supervisor-expenses'+(pc?'?pc='+encodeURIComponent(pc):''),[pc]);
+ const [scope,Scope]=useState('accounts'),[range,Range]=useState(['','']);
+ const [allDates,setAllDates]=useState(true);
+ const [cycleMessage,setCycleMessage]=useState('');
+ function editPeriod(next:string[]){
+  Range(next);
+  setAllDates(!next.some(Boolean));
+  setCycleMessage('');
+ }
+ const supervisor=scope.startsWith('sup:')?scope.slice(4):'';
+ const [ulb,setUlb]=useState('');
+ const query=new URLSearchParams({pc,supervisor,ulb,start:allDates?'':range[0],end:allDates?'':range[1]}).toString();
+ const [list,err,load]=useLoad<any>('supervisor-expenses?'+query,[query]);
+ function selectCycle(value,options){
+  Scope(value);
+  const person=options.supervisors.find(x=>'sup:'+x.id===value);
+  editPeriod(expenseCycle(options,person?.id,person?.ulb||(value.startsWith('ulb:')?value.slice(4):''))||['','']);
+ }
+ useEffect(()=>{if(opts)selectCycle('accounts',opts)},[!!opts]);
+ const validPeriod=!!range[0]&&!!range[1]&&range[0]<=range[1];
+ function shiftPeriod(direction){
+  const span=Date.parse(range[1])-Date.parse(range[0])+dayMillis;
+  editPeriod(range.map(d=>new Date(Date.parse(d)+direction*span).toISOString().slice(0,10)));
+ }
  const [m,M]=useState<any>(null);
  const [ups,_u,loadUps]=useLoad<any>('supervisor-expenses/uploads');
  const refresh=async()=>{await Promise.all([load(),loadOpts(),loadUps()])};
@@ -377,7 +420,7 @@ export function SupervisorExpenses({user,initialOpen,onInitialOpenHandled}:any){
  const queueRows=(key:string)=>key==='all'?base:base.filter(x=>x[key]>0);
  const items=queueRows(queue);
  const openReview=(r:any)=>M({type:'sheet',id:r.id,initialLines:['flagged','bills_awaited'].includes(queue)?queue:'all'});
- useEffect(()=>{if(initialOpen&&list?.items?.some((x:any)=>String(x.id)===String(initialOpen))){openReview(list.items.find((x:any)=>String(x.id)===String(initialOpen)));onInitialOpenHandled&&onInitialOpenHandled()}},[initialOpen,list]);
+ useEffect(()=>{if(initialOpen){openReview({id:initialOpen});onInitialOpenHandled&&onInitialOpenHandled()}},[initialOpen]);
  const total=useMemo(()=>sum(items.map((x:any)=>x.total)),[items]);
  const payable=useMemo(()=>sum(items.map((x:any)=>x.payable||'0')),[items]);
  if(!opts)return <Section title="Supervisor expenses"><ErrorText e={_e}/>{!_e&&'Loading…'}</Section>;
@@ -386,6 +429,34 @@ export function SupervisorExpenses({user,initialOpen,onInitialOpenHandled}:any){
   <datalist id="fs-ulbs">{opts.ulbs.map((x:string)=><option key={x} value={x}/>)}</datalist>
   <Section title="Field supervisor expense sheets" sub="Type in the supervisors' paper forms here. Each supervisor has one sheet per expense period: a later bill for the same period is added to the same sheet."
    actions={<>{canWrite&&<><button className="primary" onClick={()=>M({type:'bill'})}><Plus size={15}/>Enter bill</button><button className="soft" onClick={()=>M({type:'upload'})}><Upload size={15}/>Upload supervisor sheet</button></>}<button className="soft" onClick={()=>M({type:'sups'})}><UsersRound size={15}/>PCs and field supervisors</button></>}>
+   <div className="row gap wrap">
+    <L label="ULB"><select aria-label="ULB" value={ulb} onChange={e=>{
+     const next=e.target.value;
+     setUlb(next);
+     selectCycle(next?'ulb:'+next:'accounts',opts);
+    }}><option value="">All ULBs</option>{opts.ulbs.map(x=><option key={x} value={x}>{x}</option>)}</select></L>
+    <L label="Supervisor"><select aria-label="Supervisor for expense cycle" value={supervisor} onChange={e=>{
+     const id=e.target.value;
+     selectCycle(id?'sup:'+id:ulb?'ulb:'+ulb:'accounts',opts);
+    }}><option value="">All supervisors</option>{opts.supervisors.filter(x=>!ulb||x.ulb===ulb).map(x=><option key={x.id} value={x.id}>{x.name} · {x.code}</option>)}</select></L>
+    <L label="Period from"><input id="cycle-from" type="date" value={range[0]} onChange={e=>editPeriod([e.target.value,range[1]])}/></L>
+    <L label="Period to"><input id="cycle-to" type="date" value={range[1]} onChange={e=>editPeriod([range[0],e.target.value])}/></L>
+    <button className="soft small" disabled={!validPeriod} onClick={()=>shiftPeriod(-1)}>Previous period</button>
+    <button className="soft small" disabled={!validPeriod} onClick={()=>shiftPeriod(1)}>Next period</button>
+    <button className={'soft small'+(allDates?' selected':'')} aria-pressed={allDates} onClick={()=>{setAllDates(true);setCycleMessage('')}}>All dates</button>
+    {allDates&&validPeriod&&<button className="textbtn small" onClick={()=>setAllDates(false)}>Show selected period</button>}
+    {canWrite&&<Busy label="Use as repeating cycle" run={async()=>{
+     if(!validPeriod){
+      setCycleMessage(range[0]&&range[1]?'Period to must be on or after Period from.':'Choose a start and end date for the repeating cycle.');
+      document.getElementById(range[0]?'cycle-to':'cycle-from')?.focus();
+      return;
+     }
+     await api('supervisor-expenses/cycle',{scope,period_start:range[0],period_end:range[1]});
+     await loadOpts();
+     setCycleMessage('Repeating cycle saved.');
+    }}/>}
+   </div>
+   <div className="muted small" role="status">{cycleMessage||(allDates?'Showing sheets for all dates.':'')}</div>
    <div className="row gap" style={{marginBottom:10}}>
     <L label="Project Coordinator (PC)"><input list="fs-pcs" value={pc} onChange={e=>Pc(e.target.value)} placeholder="All PCs — type a name"/></L>
     <L label="Approval / payment"><select value={st} onChange={e=>St(e.target.value)}><option value="">All</option>{['Draft','Waiting for approval','Unpaid','Part paid','Paid','Rejected'].map(x=><option key={x} value={x}>{STATE_LABEL[x]}</option>)}</select></L>
